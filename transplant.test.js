@@ -12554,3 +12554,26 @@ test('native string-size errors during final verification become scoped parser l
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
 })
+
+test('pending banner labels partial state as Move stopped instead of Cloud checks', async () => {
+  const h = await home()
+  const extra = id(943)
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  const all = await accounts(h.paths), from = all.find(row => row.account === h.acct.P), to = all.find(row => row.account === h.acct.Z)
+  const moved = await executeMove([from], to, h.paths, { processes: [] })
+  const receipt = JSON.parse(await readFile(moved.file, 'utf8'))
+
+  await h.write(extra, [entry('user', 2, null, extra)])
+  await h.record('P', extra, rehomeRecord({ title: 'Stuck session' }))
+  receipt.localStopped = true
+  receipt.failed = [{ id: extra, title: 'Stuck session', error: 'Local bridge metadata: transcript changed',
+    sources: [{ account: h.acct.P, org: h.org.P, label: from.label, id: extra, sessionId: `local_${extra}`, file: path.join(h.dir('P'), `local_${extra}.json`), title: 'Stuck session' }] }]
+  await writeFile(moved.file, JSON.stringify(receipt))
+
+  const blocked = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.Z])
+  assert.notEqual(blocked.code, 0)
+  assert.match(blocked.stdout, /pending\s+Move stopped \|/)
+  assert.doesNotMatch(blocked.stdout, /Cloud checks/)
+})
+
