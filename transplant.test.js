@@ -12554,3 +12554,30 @@ test('native string-size errors during final verification become scoped parser l
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
 })
+
+test('--from ignores hidden empty stray folders while still selecting non-empty strays', async () => {
+  const h = await home()
+  const sid = id(942)
+  await mkdir(path.join(h.paths.records, h.acct.P, h.org.Z), { recursive: true })
+  await mkdir(path.join(h.paths.records, h.acct.Q, h.org.T), { recursive: true })
+  await mkdir(h.paths.state, { recursive: true })
+  await writeFile(path.join(h.paths.state, 'logins.json'), JSON.stringify({ emails: { [h.acct.Q]: 'q@example.com' }, orgs: { [h.org.Q]: 'Personal' },
+    members: { [h.acct.Q]: { orgs: [h.org.Q], at: 1 }, [h.acct.T]: { orgs: [id(940)], at: 1 } } }))
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  await h.write(sid, [entry('user', 2, null, sid)])
+  await writeFile(path.join(h.paths.records, h.acct.Q, h.org.T, `local_${sid}.json`), JSON.stringify({ sessionId: `local_${sid}`, cliSessionId: sid, cwd: '/tmp/fixture', title: 'Left behind', isArchived: false }))
+
+  const dry = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.Z, '--json'])
+  assert.equal(dry.code, 0, dry.stderr)
+  assert.equal(lines(dry.stdout).at(-1).planned, 1)
+
+  const straySource = await cli(h.root, ['--dry-run', '--from', `${h.acct.Q} ${h.org.T}`, '--to', h.acct.Z, '--json'])
+  assert.equal(straySource.code, 0, straySource.stderr)
+  assert.equal(lines(straySource.stdout).at(-1).planned, 1)
+
+  const emptyStray = await cli(h.root, ['--dry-run', '--from', `${h.acct.P} ${h.org.Z}`, '--to', h.acct.Z, '--json'])
+  assert.notEqual(emptyStray.code, 0)
+  assert.match(JSON.parse(emptyStray.stdout).reason, /matches no account/)
+})
+
