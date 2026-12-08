@@ -12554,3 +12554,29 @@ test('native string-size errors during final verification become scoped parser l
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
 })
+
+test('Keep local tolerates a worktree session returned to originCwd while keeping Undo strict', async () => {
+  const h = await home()
+  const originCwd = '/tmp/worktree-repo'
+  const worktreeCwd = `${originCwd}/.claude/worktrees/feature-123`
+  const worktreeDir = path.join(h.paths.pool, worktreeCwd.replace(/[^a-zA-Z0-9-]/g, '-'))
+  const originDir = path.join(h.paths.pool, originCwd.replace(/[^a-zA-Z0-9-]/g, '-'))
+  await mkdir(path.join(worktreeDir, SOURCE), { recursive: true })
+  await writeFile(path.join(worktreeDir, `${SOURCE}.jsonl`), `${JSON.stringify(entry('user', 1, null, SOURCE))}\n`)
+  await writeFile(path.join(worktreeDir, SOURCE, 'meta.txt'), 'sidecar\n')
+  await h.record('T', SOURCE, rehomeRecord({ cwd: worktreeCwd, originCwd }))
+  const all = await accounts(h.paths), from = all.find(row => row.account === h.acct.T), to = all.find(row => row.account === h.acct.Z)
+  const moved = await moveWithPending(h, [from], to)
+  const row = moved.receipt.sessions[0]
+
+  await mkdir(originDir, { recursive: true })
+  await rename(path.join(worktreeDir, `${SOURCE}.jsonl`), path.join(originDir, `${SOURCE}.jsonl`))
+  await rename(path.join(worktreeDir, SOURCE), path.join(originDir, SOURCE))
+  await writeFile(row.record, JSON.stringify({ ...JSON.parse(await readFile(row.record, 'utf8')), cwd: originCwd, originCwd }))
+
+  const kept = await keepLocal(h.paths)
+  assert.equal(kept.ok, true, JSON.stringify(kept.refused))
+  assert.equal(kept.cancelled, 1)
+  assert.ok((await undo(h.paths, { processes: [] })).changed.some(value => /desktop record|transcript/.test(value)))
+})
+
