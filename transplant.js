@@ -5627,7 +5627,8 @@ async function main(argv) {
   const deferred = await deferredWorkflow(paths)
   if (deferred) {
     const labels = deferred.sources.map((source) => source.label).join(', ')
-    report('pending', `${deferred.mode === 'undo' ? 'Undo' : deferred.mode === 'local' ? 'Held sessions' : 'Cloud checks'} | ${labels}`)
+    const kind = deferred.mode === 'undo' ? 'Undo' : deferred.mode === 'local' ? 'Held sessions' : deferred.mode === 'partial' ? 'Move stopped' : deferred.mode === 'recovery' ? 'Recovery' : 'Cloud checks'
+    report('pending', labels ? `${kind} | ${labels}` : kind)
     process.exitCode = 1
     return args.json
       ? emit({ done: true, ok: false, complete: false, pendingCloud: deferred.mode === 'cloud' ? deferred.sources.length : 0, pendingUndo: deferred.mode === 'undo' ? deferred.sources.map((source) => source.label) : [], pendingLabels: deferred.sources.map((source) => source.label), reason: 'Finish or undo the pending move before starting another' })
