@@ -2911,17 +2911,41 @@ async function changed(file, sessionId, known) {
   return semantic(data.entries, sessionId, data.invalid) !== known.semantic || (known.bridge !== undefined && data.entries.some((entry) => entry.type === 'bridge-session') !== known.bridge)
 }
 
+const worktreeReturned = (row, record) => Boolean(
+  row.strategy === 'rehome' &&
+  row.recordSnapshot?.originCwd &&
+  typeof row.recordSnapshot.cwd === 'string' &&
+  row.recordSnapshot.cwd.startsWith(`${row.recordSnapshot.originCwd}/.claude/worktrees/`) &&
+  record?.originCwd === row.recordSnapshot.originCwd &&
+  record?.cwd === row.recordSnapshot.originCwd
+)
+
 async function targetChanges(row, liveWorkers, checkShared = true, allowRecordDrift = false) {
   const changes = []
+  const currentRecord = await readFile(row.record).catch(() => null)
+  let record = null
+  let recordChanged = !currentRecord
+  if (currentRecord) {
+    try { record = JSON.parse(currentRecord) } catch { recordChanged = true }
+  }
+  const returned = allowRecordDrift && worktreeReturned(row, record)
+  const relocatedProject = returned ? path.join(path.dirname(path.dirname(row.targetTranscript)), record.cwd.replace(/[^a-zA-Z0-9-]/g, '-')) : null
   if (row.strategy === 'rehome') {
-    const currentFingerprint = await fingerprint(row.targetTranscript).catch(() => null)
+    const relocatedTranscript = relocatedProject ? path.join(relocatedProject, path.basename(row.targetTranscript)) : null
+    const currentFingerprint = await fingerprint(row.targetTranscript).catch(() => null) ?? (relocatedTranscript ? await fingerprint(relocatedTranscript).catch(() => null) : null)
     if (!currentFingerprint) changes.push('transcript missing')
     else if (checkShared && row.transcriptFingerprint && currentFingerprint !== row.transcriptFingerprint) changes.push('transcript')
     else if (checkShared && !await bridgeIntact(row)) changes.push('transcript')
     const targetDir = row.targetDir ?? path.join(path.dirname(row.targetTranscript), row.targetId)
-    const sidecarsExist = !row.sidecars?.count || await exists(targetDir)
+    const relocatedDir = relocatedProject ? path.join(relocatedProject, row.targetId) : null
+    const usingRelocatedDir = Boolean(relocatedDir && !(await exists(targetDir)) && await exists(relocatedDir))
+    const activeDir = usingRelocatedDir ? relocatedDir : targetDir
+    const sidecarsExist = !row.sidecars?.count || await exists(activeDir)
     if (!sidecarsExist) changes.push('sidecars missing')
-    else if (row.sidecars?.canonicalRoot && await mappedPath(targetDir).catch(() => null) !== row.sidecars.canonicalRoot || checkShared && row.sidecars?.fingerprint && !sameTree(row.sidecars, await treeFingerprint(targetDir).catch(() => null))) {
+    else if (usingRelocatedDir) {
+      const relocatedRoot = await mappedPath(relocatedProject).catch(() => null)
+      if (!relocatedRoot || await mappedPath(activeDir).catch(() => null) !== path.join(relocatedRoot, row.targetId)) changes.push('sidecars')
+    } else if (row.sidecars?.canonicalRoot && await mappedPath(targetDir).catch(() => null) !== row.sidecars.canonicalRoot || checkShared && row.sidecars?.fingerprint && !sameTree(row.sidecars, await treeFingerprint(targetDir).catch(() => null))) {
       changes.push('sidecars')
     }
   } else {
@@ -2930,20 +2954,17 @@ async function targetChanges(row, liveWorkers, checkShared = true, allowRecordDr
     const currentSidecars = await manifest(targetDir).catch(() => null)
     if (!currentSidecars || currentSidecars.sha !== row.sidecars.sha) changes.push('sidecars')
   }
-  const currentRecord = await readFile(row.record).catch(() => null)
-  let recordChanged = !currentRecord
-  if (currentRecord) {
-    try {
-      const record = JSON.parse(currentRecord)
-      if (allowRecordDrift && row.recordSnapshot) {
-        const rewound = row.strategy === 'rehome' && record.cliSessionId !== row.targetId && UUID.test(record.cliSessionId ?? '') &&
-          priorSessions(record).includes(row.targetId) &&
-          (await stat(path.join(path.dirname(row.targetTranscript), `${record.cliSessionId}.jsonl`)).catch(() => null))?.isFile()
-        recordChanged = !validDesktopRecord({ file: row.record, record }) ||
-          ['sessionId', 'cwd', 'originCwd'].some(key => record[key] !== row.recordSnapshot[key]) ||
-          row.recordSnapshot.cliSessionId !== row.targetId || (!rewound && record.cliSessionId !== row.targetId) || record.sessionId !== row.targetRecordId
-      } else recordChanged = !row.recordSemantic || recordSemantic(record) !== row.recordSemantic
-    } catch { recordChanged = true }
+  if (record) {
+    if (allowRecordDrift && row.recordSnapshot) {
+      const rewindDirs = [path.dirname(row.targetTranscript), ...(relocatedProject ? [relocatedProject] : [])]
+      const rewound = row.strategy === 'rehome' && record.cliSessionId !== row.targetId && UUID.test(record.cliSessionId ?? '') &&
+        priorSessions(record).includes(row.targetId) &&
+        (await Promise.all(rewindDirs.map(dir => stat(path.join(dir, `${record.cliSessionId}.jsonl`)).catch(() => null)))).some(detail => detail?.isFile())
+      const structuralKeys = returned ? ['sessionId', 'originCwd'] : ['sessionId', 'cwd', 'originCwd']
+      recordChanged = !validDesktopRecord({ file: row.record, record }) ||
+        structuralKeys.some(key => record[key] !== row.recordSnapshot[key]) ||
+        row.recordSnapshot.cliSessionId !== row.targetId || (!rewound && record.cliSessionId !== row.targetId) || record.sessionId !== row.targetRecordId
+    } else recordChanged = !row.recordSemantic || recordSemantic(record) !== row.recordSemantic
   }
   if (recordChanged) changes.push('desktop record')
   if (!allowRecordDrift && !row.taskFamily && row.taskFile && (await taskSessions(row.taskFile)).has(row.targetRecordId ?? `local_${row.targetId}`) !== row.taskOwned) changes.push('scheduled tasks')
