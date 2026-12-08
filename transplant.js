@@ -5120,9 +5120,9 @@ function describe(list) {
 function find(all, sel, target = false) {
   const hay = (a) => `${a.email ?? ''} ${a.account} ${a.orgName ?? ''} ${a.org}`.toLowerCase()
   const hits = all.filter((a) => sel.toLowerCase().split(/\s+/).every((t) => hay(a).includes(t)))
-  const usable = target ? hits.filter((a) => !a.stray) : hits
+  const usable = target ? hits.filter((a) => !a.stray) : hits.filter((a) => !idleStray(a))
   if (usable.length === 1) return usable[0]
-  if (hits.length && !usable.length) throw new Error(`${hits[0].label} ${STRAY_TARGET}`)
+  if (hits.length && !usable.length) throw new Error(target ? `${hits[0].label} ${STRAY_TARGET}` : `"${sel}" matches no account`)
   throw new Error(usable.length ? `"${sel}" matches ${usable.map((a) => a.label).join(', ')}` : `"${sel}" matches no account`)
 }
 
