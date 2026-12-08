@@ -219,6 +219,7 @@ const keptCopy = receipt => {
 const receiptOkay = (receipt) => receipt.verification?.ok !== false && (receipt.failed ?? []).every(keptCopy(receipt))
 const finishOkay = (receipt) => receipt.verification?.ok !== false && !receipt.verification?.problems?.length &&
   !(receipt.failed ?? []).some(row => actionableCloudFailure(receipt, row)) && !(receipt.cloudError && openCloudChecks(receipt).length)
+const pendingPartial = (receipt) => Boolean(receipt?.localStopped && !receipt.localCancelledAt && receiptSummary(receipt).notMoved.length)
 const problemText = (problem) => `${problem.title ?? problem.id} | ${problem.check} verification failed`
 const cancelCloudChecks = (receipt, checks = openCloudChecks(receipt)) => {
   for (const check of checks) {
@@ -3069,7 +3070,10 @@ async function deferredWorkflow(paths, latest) {
     return { ...latest, mode: 'local', sources }
   }
   const sources = openCloudChecks(receipt)
-  if (!sources.length && receipt.localStopped && !receipt.localCancelledAt) return { ...latest, mode: 'partial', sources: receipt.fromAccounts.filter(source => receiptSummary(receipt).notMoved.some(row => sameAccount(row, source))) }
+  if (!sources.length && pendingPartial(receipt)) {
+    const partial = receipt.fromAccounts.filter(source => receiptSummary(receipt).notMoved.some(row => sameAccount(row, source)))
+    if (partial.length) return { ...latest, mode: 'partial', sources: partial }
+  }
   return sources.length ? { ...latest, mode: 'cloud', sources } : null
 }
 
@@ -4352,6 +4356,7 @@ async function transfer(inv, to, paths, report, context = {}) {
       if (result?.deferred || result?.recoveryRequired) return result
     }
     if (receiptSummary(result.receipt).notMoved.some(row => retrying.has(row.file))) result.receipt.localStopped = true
+    else if (result.receipt.localStopped && !receiptSummary(result.receipt).notMoved.length) delete result.receipt.localStopped
     await saveJson(result.file, result.receipt)
   }
   const receipt = result?.receipt
@@ -4376,7 +4381,7 @@ async function transfer(inv, to, paths, report, context = {}) {
     await saveJson(result.file, receipt)
   }
   const pendingCloud = openCloudChecks(receipt).length
-  return { ...result, summary: receiptSummary(receipt), ok: receiptOkay(receipt), complete: !pendingCloud && !receipt.held?.length && !receipt.localStopped, pendingCloud,
+  return { ...result, summary: receiptSummary(receipt), ok: receiptOkay(receipt), complete: !pendingCloud && !receipt.held?.length && !pendingPartial(receipt), pendingCloud,
     pendingLabels: cloudCheckLabels(receipt), held: receipt.held, added: receipt.sessions.length - firstCount,
     targetChanged: receipt.sessions.length > firstCount || receipt.superseded.slice(firstSuperseded).some(row => !row.source), problems: receipt.verification?.problems ?? [] }
 }
@@ -4576,6 +4581,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   delete receipt.appendCheckpoint
   delete receipt.cloudAttempts
   receipt.failed = receipt.failed.flatMap(unheldFailures)
+  if (receipt.localStopped && !receiptSummary(receipt).notMoved.length) delete receipt.localStopped
   await save()
   context.sessionProgress?.(receipt)
   if (inv.move.length || context.wholeOperation) {
@@ -4614,7 +4620,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   if (retired) report('retired', `${count(retired)} source records → quarantine | chat messages unchanged`)
   const resultOkay = receiptOkay(receipt)
   const newerCloud = receipt.cloudChecks.reduce((total, check) => total + (check.later?.length ?? 0), 0)
-  return { file, receipt, unwound, summary: receiptSummary(receipt), checks: lines, problems: receipt.verification.problems, ok: resultOkay, complete: pendingCloud === 0 && !receipt.held.length && !receipt.localStopped, added: receipt.sessions.length - previousCount, targetChanged: receipt.sessions.length > previousCount || receipt.superseded.slice(previousSuperseded).some((row) => !row.source), held: receipt.held, pendingCloud, pendingLabels: cloudCheckLabels(receipt), newerCloud, cloudChecked: inv.cloud?.checked ? 1 : 0 }
+  return { file, receipt, unwound, summary: receiptSummary(receipt), checks: lines, problems: receipt.verification.problems, ok: resultOkay, complete: pendingCloud === 0 && !receipt.held.length && !pendingPartial(receipt), added: receipt.sessions.length - previousCount, targetChanged: receipt.sessions.length > previousCount || receipt.superseded.slice(previousSuperseded).some((row) => !row.source), held: receipt.held, pendingCloud, pendingLabels: cloudCheckLabels(receipt), newerCloud, cloudChecked: inv.cloud?.checked ? 1 : 0 }
 }
 
 export function finishPending(paths, options = {}) {
@@ -4636,7 +4642,7 @@ export function finishPending(paths, options = {}) {
     const outstanding = openCloudChecks(receipt)
     if (!outstanding.length) {
       if (latest.projected) await saveJson(file, receipt)
-      const ok = finishOkay(receipt), complete = !receipt.held?.length && (!receipt.localStopped || Boolean(receipt.localCancelledAt))
+      const ok = finishOkay(receipt), complete = !receipt.held?.length && !pendingPartial(receipt)
       const nothing = ok && complete
       return { nothing, receipt, file, summary: receiptSummary(receipt), ok, complete, pendingCloud: 0, failed: (receipt.failed ?? []).filter(row => row.cloudAccount ? actionableCloudFailure(receipt, row) : nothing),
         notMoved: nothing ? [] : (receipt.failed ?? []).filter(row => !row.cloudAccount), problems: receipt.verification?.problems ?? [],
@@ -4704,7 +4710,7 @@ export function finishPending(paths, options = {}) {
       receipt,
       summary: receiptSummary(receipt),
       ok,
-      complete: pendingCloud === 0 && !receipt.held?.length && (!receipt.localStopped || Boolean(receipt.localCancelledAt)),
+      complete: pendingCloud === 0 && !receipt.held?.length && !pendingPartial(receipt),
       pendingCloud,
       pendingLabels: cloudCheckLabels(receipt),
       cloudArchived: completedRemote.length,
@@ -4731,7 +4737,7 @@ export function keepLocal(paths, options = {}) {
     const checks = options.checks?.length ? available.filter(check => options.checks.includes(cloudCancelToken(file, check))) : available
     if (options.checks?.length && checks.length !== new Set(options.checks).size) return { refused: [], code: 'PENDING_CHANGED', reason: 'The pending source checks changed. Review them again.' }
     const heldCancelled = options.checks?.length ? 0 : heldCount(receipt.held)
-    if (!checks.length && !heldCancelled && !receipt.localStopped) return { nothing: true, file, receipt }
+    if (!checks.length && !heldCancelled && !pendingPartial(receipt)) return { nothing: true, file, receipt }
     const unsafe = (receipt.verification?.problems ?? []).filter((problem) => checks.some((check) => cloudTagged(problem, check)))
     const refused = unsafe.map(problemText)
     const liveWorkers = workers()
@@ -5381,7 +5387,7 @@ async function main(argv) {
     const refresh = !receipt.held?.length && sameAccount(active, receipt.toAccount) && result.targetChanged === true
     const note = result.reason ?? (result.restarted ? 'Claude Desktop reopened after the move' : refresh ? NOTE : null)
     if (args.json) {
-      return emit({ done: true, ok, complete: result.complete, partial: Boolean(receipt.localStopped && !receipt.localCancelledAt), receipt: file, summary: receiptSummary(receipt), moved: receipt.sessions.length,
+      return emit({ done: true, ok, complete: result.complete, partial: pendingPartial(receipt), receipt: file, summary: receiptSummary(receipt), moved: receipt.sessions.length,
         destinationLabel: receipt.to, heldCount: heldCount(receipt.held), heldAutomatic: Boolean(receipt.held?.length) && receipt.held.every(row => row.release === 'worker'),
         sourceLabels: receipt.fromAccounts.map(source => source.label),
         code: result.code ?? (!ok ? problems.length ? 'LOCAL_VERIFICATION_FAILED' : 'MOVE_BLOCKED' : null),
@@ -5449,7 +5455,7 @@ async function main(argv) {
         done: true,
         ok: result.ok,
         complete: result.complete,
-        partial: Boolean(result.receipt?.localStopped && !result.receipt.localCancelledAt),
+        partial: pendingPartial(result.receipt),
         receipt: result.file,
         summary: result.summary,
         moved: result.receipt?.sessions.length ?? 0,
