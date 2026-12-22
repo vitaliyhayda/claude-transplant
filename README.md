@@ -244,6 +244,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 
 | Tried | Result |
 |---|---|
+| Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, text measurement crashed the menu bar app mid-move. The icon now draws precomputed digit and percent outlines |
 | Change ownership on the server | No API reassigns a session |
 | `claude --fork-session` | Copies only the compacted chain and grows disk use |
 | Copy an existing local transcript | The pool is already shared, a copy only costs disk |

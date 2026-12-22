@@ -10397,13 +10397,16 @@ struct StateChecks {
         precondition(replay.moveProgress.restarting)
         let menuSize = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)!.size
         var textHeight: Int?
-        for badge in ["", "0%", "9%", "10%", "47%", "99%", "100%"] {
+        var badges = Set<Data>()
+        for badge in [""] + (0...100).map({ "\($0)%" }) {
             let image = MenuLabel(symbol: "arrow.left.arrow.right", badge: badge).image
             precondition(image.size == menuSize && image.isTemplate && image.tiffRepresentation != nil)
             if !badge.isEmpty {
-                let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
+                let pixels = image.tiffRepresentation!
+                precondition(badges.insert(pixels).inserted)
+                let bitmap = NSBitmapImageRep(data: pixels)!
                 let rows = (0..<bitmap.pixelsHigh).filter { y in (0..<bitmap.pixelsWide).contains { x in bitmap.colorAt(x: x, y: y)!.alphaComponent > 0.4 } }.count
-                precondition(textHeight == nil || rows == textHeight)
+                precondition(rows > 0 && (textHeight == nil || rows == textHeight))
                 textHeight = rows
             }
         }
