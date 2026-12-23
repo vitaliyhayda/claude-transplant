@@ -124,6 +124,7 @@ struct Event: Decodable {
     let text: String?
     let live: Bool?
     let preparatory: Bool?
+    let workFraction: Double?
     let completed: Int?
     let total: Int?
     let done: Bool?
@@ -216,15 +217,18 @@ enum Screen: String {
 }
 
 struct MoveProgress {
-    static let phases = ["prepare", "cloudScan", "close", "rescan", "move", "verify", "retire", "finalize", "reopen", "cloud"]
-    static let costs: [String: Double] = ["prepare": 0.004, "cloudScan": 1, "close": 2, "rescan": 0.001, "move": 0.0015, "verify": 0.0003, "retire": 0.0002, "finalize": 0.0015, "reopen": 1, "cloud": 1]
-    static let scaled: Set<String> = ["prepare", "rescan", "move", "verify", "retire", "finalize"]
+    static let phases = ["prepare", "cloudScan", "recheck", "earlyMove", "earlyVerify", "earlyRetire", "earlyFinalize",
+                         "close", "rescan", "move", "verify", "retire", "finalize", "reopen", "cloud"]
+    static let preliminary = ["scan": "recheck", "move": "earlyMove", "verify": "earlyVerify", "retire": "earlyRetire", "finalize": "earlyFinalize"]
+    private var earlySessions = 0
+    private var workFraction: Double?
     var skipped: Set<String> = []
     var phase = "prepare"
     var started: TimeInterval
     var paused: TimeInterval?
     var sessions = 0
     private(set) var hasProgress = false
+    private(set) var placed = false
     var completed: Int?
     var total: Int?
     var value = 0.0
@@ -234,17 +238,38 @@ struct MoveProgress {
     init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { started = now }
 
     var percent: Int { min(99, Int(value * 100)) }
-    private func units(_ key: String) -> Double { Self.scaled.contains(key) ? Double(max(1, sessions)) : 1 }
-    private func duration(_ key: String) -> Double { skipped.contains(key) ? 0 : (Self.costs[key] ?? 1) * units(key) }
-    var detail: String { remainingSessions.flatMap { $0 > 0 ? "\(percent)% · \($0) \($0 == 1 ? "session" : "sessions") left" : nil } ?? "\(percent)%" }
+    private func duration(_ key: String) -> Double {
+        if skipped.contains(key) { return 0 }
+        let records = Double(max(1, sessions))
+        let batch = Double(key.hasPrefix("early") ? earlySessions : max(1, sessions - earlySessions))
+        switch key {
+        case "prepare": return 0.04 * records
+        case "cloudScan", "cloud": return 3
+        case "recheck", "rescan": return 0.015 * records
+        case "close": return 6
+        case "reopen": return 2
+        case "earlyMove", "move": return 0.055 * batch
+        case "earlyVerify", "verify": return 0.003 * batch
+        case "earlyRetire", "retire": return 0.001 * batch
+        default: return 0.01 * batch
+        }
+    }
+    var detail: String {
+        if phase == "reopen" { return "\(percent)% · Starting Claude now" }
+        if phase == "earlyMove", let completed, let total { return "\(percent)% · Moving sessions · \(completed) of \(total)" }
+        if phase == "earlyFinalize" || phase == "finalize" { return "\(percent)% · Finishing checks" }
+        if phase == "recheck" || phase == "rescan" { return "\(percent)% · Checking for changes" }
+        return remainingSessions.flatMap { $0 > 0 ? "\(percent)% · \($0) \($0 == 1 ? "session" : "sessions") left" : nil } ?? "\(percent)%"
+    }
     mutating func sessions(total: Int, remaining: Int) { remainingSessions = min(total, max(0, remaining)) }
 
-    mutating func update(_ stage: String, completed count: Int?, total size: Int?, preparatory: Bool = false, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    mutating func update(_ stage: String, completed count: Int?, total size: Int?, preparatory: Bool = false, workFraction: Double? = nil, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if stage == "move", (count ?? 0) > 0 { placed = true }
         if stage == "desktop", !preparatory { restarting = true }
         let mapped: String
         switch stage {
         case "scan": mapped = restarting ? "rescan" : "prepare"
-        case "cloud scan": mapped = restarting || Self.phases.firstIndex(of: phase)! >= 4 ? "cloud" : "cloudScan"
+        case "cloud scan": mapped = restarting || Self.phases.firstIndex(of: phase)! >= Self.phases.firstIndex(of: "move")! ? "cloud" : "cloudScan"
         case "desktop": mapped = "close"
         case "reopen": mapped = "reopen"
         case "move": mapped = "move"
@@ -252,7 +277,7 @@ struct MoveProgress {
         case "cloud": mapped = "cloud"
         default: return
         }
-        let next = preparatory ? "cloudScan" : mapped
+        let next = preparatory ? (Self.preliminary[stage] ?? "cloudScan") : mapped
         let index = Self.phases.firstIndex(of: next)!, previous = Self.phases.firstIndex(of: phase)!
         guard index >= previous else { return }
         if next == "move", !restarting { skipped.formUnion(["close", "rescan", "reopen"]) }
@@ -269,17 +294,21 @@ struct MoveProgress {
             started = now
         }
         hasProgress = true
-        if Self.scaled.contains(next), let size { sessions = max(sessions, size) }
+        if let size, ["scan", "move", "verify", "retire"].contains(stage) { sessions = max(sessions, size) }
+        if next == "earlyMove", let size { earlySessions = size }
+        self.workFraction = stage == "move" ? workFraction : nil
         completed = count
         total = size
         refresh(now)
     }
 
     mutating func refresh(_ now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard paused == nil else { return }
+        guard paused == nil, hasProgress else { return }
         let elapsed = max(0, now - started)
         let fraction: Double
-        if let completed, let total, total > 0 {
+        if let workFraction, (0...1).contains(workFraction) {
+            fraction = workFraction
+        } else if let completed, let total, total > 0 {
             fraction = min(1, Double(completed) / Double(total))
         } else {
             fraction = min(0.95, elapsed / max(0.1, elapsed + duration(phase)))
@@ -322,6 +351,9 @@ final class Model: ObservableObject {
     @Published private(set) var newer: String?
     @Published private(set) var updating = false
     @Published var skipRestartWarning = UserDefaults.standard.bool(forKey: "skipRestartWarning")
+    enum ClaudeLaunch { case starting, opened, failed }
+    @Published private(set) var claudeLaunch: ClaudeLaunch?
+    private var openAfterMove = false
     @Published var restartAvailable = false
     @Published var moveProgress = MoveProgress()
     var snapshotFailed = false
@@ -410,7 +442,7 @@ final class Model: ObservableObject {
     }
     var activePendingAccount: Account? { pendingAccounts.first { $0.active == true } }
     var recoveryProblem: RecoveryProblem? { accounts.compactMap(\.recoveryProblem).first }
-    var canMutate: Bool { !running && !updating && recoveryProblem == nil && !recoveryBlocked }
+    var canMutate: Bool { !running && !updating && claudeLaunch != .starting && recoveryProblem == nil && !recoveryBlocked }
     var undoPending: Bool { pendingAccounts.contains { $0.pending == "undo" } }
     var directActions: Bool { screen == .blocked }
     var canKeepLocal: Bool { canMutate && (partialResult || pendingAccounts.contains { ["cloud", "local", "partial"].contains($0.pending ?? "") }) }
@@ -567,7 +599,12 @@ final class Model: ObservableObject {
         if account.pendingAction == "sign-in" { return .signIn }
         return account.pending == "cloud" && account.pendingAction == "wait" ? .moved : .restart
     }
-    var displaySummary: String { recoveryProblem != nil ? "The last move is paused." : running ? moveProgress.detail : sourceActivity.flatMap(sourceProgressText) ?? (note.isEmpty ? pendingPrompt : note) }
+    var displaySummary: String {
+        if recoveryProblem != nil { return "The last move is paused." }
+        if claudeLaunch == .starting { return pendingResult ? "Local sessions moved. Starting Claude now." : "All moved. Starting Claude now." }
+        if claudeLaunch == .failed { return "Sessions moved. Claude could not open." }
+        return running ? moveProgress.detail : sourceActivity.flatMap(sourceProgressText) ?? (note.isEmpty ? pendingPrompt : note)
+    }
     var statusDetail: String? {
         if let problem = recoveryProblem { return problem.error.sentence.punctuated }
         guard !running, !stopped, !reviewRestart,
@@ -584,7 +621,10 @@ final class Model: ObservableObject {
         if undoPending { return pendingAccounts.contains { $0.pendingPartial == true } ? "Undo is partly done" : "Undo is waiting" }
         return pendingMoved > 0 ? quantity(pendingMoved, "session moved", "sessions moved") : "No sessions moved yet"
     }
-    var visibleCompletion: (summary: String, detail: String)? { canMutate ? receiptCompletion ?? completion : nil }
+    var visibleCompletion: (summary: String, detail: String)? {
+        guard canMutate, let done = receiptCompletion ?? completion else { return nil }
+        return (done.summary, claudeLaunch == .opened ? "History verified · Claude opened" : done.detail)
+    }
     private var receiptCompletion: (summary: String, detail: String)? {
         guard let receipt = latestReceipt, receipt > dismissed, let destination = accounts.lazy.compactMap(\.receiptDone).first,
               let summary = receiptSummaries.first, summary.moved > 0, summary.notMoved.isEmpty, summary.attention.isEmpty else { return nil }
@@ -627,7 +667,7 @@ final class Model: ObservableObject {
     }
 
     func reset() {
-        guard !running, !updating, movable else { return }
+        guard !running, !updating, claudeLaunch != .starting, movable else { return }
         dismiss()
         clearResult()
         completion = nil
@@ -671,6 +711,7 @@ final class Model: ObservableObject {
     }
 
     private func clearResult() {
+        claudeLaunch = nil
         failedFinish = nil
         sweepFailureReceipt = nil
         restartNote = nil
@@ -742,6 +783,8 @@ final class Model: ObservableObject {
     private func clearSelection() { excluded = []; from = []; to = nil; targetChosen = false; selectionComplete = true }
 
     func begin(resetProgress: Bool = true) {
+        claudeLaunch = nil
+        openAfterMove = false
         failedFinish = nil
         sweepFailureReceipt = nil
         restartNote = nil
@@ -783,7 +826,7 @@ final class Model: ObservableObject {
                     return
                 }
                 updateSourceActivity(event)
-                moveProgress.update(stage, completed: event.completed, total: event.total, preparatory: event.preparatory == true)
+                moveProgress.update(stage, completed: event.completed, total: event.total, preparatory: event.preparatory == true, workFraction: event.workFraction)
                 badge = "\(moveProgress.percent)%"
             } else {
                 lines.removeAll { $0.0 == stage }
@@ -836,7 +879,11 @@ final class Model: ObservableObject {
             } else {
                 note = event.restarted == true && moved == 0 ? "Claude restarted." : event.complete == true ? prefix + "The move is complete." : pendingResult ? prefix + "Remaining work is waiting." : moved > 0 ? "\(moved) moved." : "Nothing to move."
             }
-            if event.ok == true, event.complete == true, moved > 0, notMoved == 0, issues == 0, !pendingResult, event.keptLocal == nil, event.heldCancelled == nil {
+            let movedCleanly = event.ok == true && moved > 0 && notMoved == 0 && issues == 0 && event.keptLocal == nil && event.heldCancelled == nil
+            openAfterMove = movedCleanly && event.restarted != true && moveProgress.placed && (operationArgs.contains("--from") || operationArgs.first == "finish") &&
+                event.recoveryRequired != true && event.partial != true && (event.heldCount ?? 0) == 0 && waiting.isEmpty &&
+                ((event.complete == true && !pendingResult) || pendingCloud > 0)
+            if movedCleanly, event.complete == true, !pendingResult {
                 completion = completed(moved, event.destinationLabel ?? operationDestination ?? accounts.first(where: { $0.id == to })?.label)
                 note = completion!.summary
             }
@@ -1138,10 +1185,23 @@ final class Model: ObservableObject {
         if status != 0, note.isEmpty { lines.append(("reason", error)); note = "\(operationName) stopped: the operation did not complete."; stopped = true; preserveNotice = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, !self.running else { return }
-            if !self.restartAvailable || self.symbol != "exclamationmark.triangle" { self.symbol = self.restartAvailable ? "info.circle" : "arrow.left.arrow.right" }
+            if self.claudeLaunch != .failed && (!self.restartAvailable || self.symbol != "exclamationmark.triangle") { self.symbol = self.restartAvailable ? "info.circle" : "arrow.left.arrow.right" }
             self.badge = ""
         }
+        if status == 0, openAfterMove, !claudeIsRunning { openClaude() }
         refresh()
+    }
+
+    func openClaude() {
+        guard claudeLaunch != .starting else { return }
+        restartAvailable = false
+        if claudeIsRunning { claudeLaunch = .opened; symbol = "checkmark"; return }
+        claudeLaunch = .starting
+        launchClaude { [weak self] opened in
+            guard let self, self.claudeLaunch == .starting else { return }
+            self.claudeLaunch = opened ? .opened : .failed
+            self.symbol = opened ? "checkmark" : "exclamationmark.triangle"
+        }
     }
 
     private func notify(_ title: String, _ body: String) {
@@ -1171,7 +1231,23 @@ final class Model: ObservableObject {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: node(config.node))
         process.arguments = config.arguments(args)
+        if args.contains("--from") || args.first == "finish" { process.qualityOfService = .userInitiated }
         launch(process, timeout: args.first == "accounts", line: line, done: done)
+    }
+
+    private let claudeID = "com.anthropic.claudefordesktop"
+    private var claudeIsRunning: Bool {
+        demo || snapshot || NSRunningApplication.runningApplications(withBundleIdentifier: claudeID).contains { !$0.isTerminated }
+    }
+
+    private func launchClaude(_ done: @escaping @MainActor (Bool) -> Void) {
+        guard !demo, !snapshot, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeID) else { done(false); return }
+        let options = NSWorkspace.OpenConfiguration()
+        options.activates = false
+        NSWorkspace.shared.openApplication(at: url, configuration: options) { app, error in
+            let opened = error == nil && app?.isTerminated == false
+            Task { @MainActor in done(opened) }
+        }
     }
 
     private func launch(_ process: Process, timeout: Bool = false, line: @escaping (String) -> Void = { _ in }, done: @escaping (Int32, String) -> Void) {
@@ -1451,7 +1527,9 @@ struct Panel: View {
                     else { ScrollView { detailRows }.frame(height: 200) }
                 }.font(.caption)
             }
-            if model.restartAvailable && model.pendingAccounts.isEmpty {
+            if model.claudeLaunch == .failed {
+                Button("Open Claude", action: model.openClaude).disabled(!model.canMutate)
+            } else if model.restartAvailable && model.pendingAccounts.isEmpty {
                 Button(action: { model.restartDesktop() }) { Text("Restart Claude").font(.callout.weight(.medium)).underline() }.buttonStyle(.plain)
                     .disabled(!model.canMutate)
             }

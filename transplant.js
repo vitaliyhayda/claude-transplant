@@ -282,10 +282,11 @@ export function parseProcesses(processes, commands, app = '/Applications/Claude.
   return rows
 }
 
-const processTable = (app) => {
+const processTable = (app, retry = true) => {
   const options = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }
   const processes = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,comm='], options)
   const commands = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,command='], options)
+  if (retry && [processes, commands].some(result => ['ETIMEDOUT', 'EINTR'].includes(result.error?.code))) return processTable(app, false)
   if ([processes, commands].some((result) => result.error || result.status !== 0)) throw new Error('cannot inspect running workers')
   const directory = path.join(os.homedir(), '.claude/sessions')
   let registrations = []
@@ -495,7 +496,7 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
   const shutdownWait = io.shutdownWait ?? SHUTDOWN_WAIT
   const file = path.join(paths.state, 'restart.json')
   const state = { at: stamp(), attemptId: randomUUID(), requestedAt: new Date().toISOString(), app: paths.claudeApp, desktop: plan.desktop, held: plan.held,
-    outcome: 'closing' }
+    outcome: 'checking' }
   const origin = plan.receiptFile ?? (plan.selection ? path.join(paths.state, `${state.at}.json`) : null)
   const kind = plan.kind === 'undo' ? 'undo' : plan.resume || ['finish', 'recover'].includes(plan.kind) ? 'finish' : plan.kind === 'move' ? 'move' : 'restart'
   const diagnostic = (event, extra = {}) => appendRestartEvent(paths, { event, kind, attemptId: state.attemptId, at: new Date().toISOString(),
@@ -513,7 +514,6 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
     if (now() - lastProgress >= (io.stallWait ?? STALL_WAIT)) throw Object.assign(new Error('The move stopped making progress'), { code: 'MOVE_STALLED' })
   }
   await mkdir(paths.state, { recursive: true, mode: 0o700 })
-  await save()
   await diagnostic('start')
   let result, failure, stopCode
   try {
@@ -522,6 +522,8 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
     if (!desktop || restartFingerprint(desktop, live) !== plan.fingerprint) throw Object.assign(new Error('Open Claude sessions changed. Review the restart plan again.'), { code: 'RESTART_PLAN_CHANGED' })
     if (plan.held.some((held) => live.some((row) => row.worker && row.desktopPid !== desktop.pid && ownsWorker(new Set(row.ids), held.id, held.recordId)))) throw Object.assign(new Error('An external worker now owns a held session. No restart was started.'), { code: 'RESTART_EXTERNAL_WORKER' })
     report('desktop', 'Closing Claude Desktop', { live: true })
+    await saveJson(file, { ...state, outcome: 'closing' })
+    state.outcome = 'closing'
     const shutdownDeadline = now() + shutdownWait
     const quit = await run('/usr/bin/osascript', ['-e', `tell application ${JSON.stringify(paths.claudeApp)} to quit`], Math.max(0, shutdownDeadline - now()))
     const gone = quit.status === 0 && await waitFor(() => !inspect().some((row) => plan.members.some((prior) => processIdentity(prior) === processIdentity(row))), shutdownDeadline, now, wait)
@@ -540,10 +542,10 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
   } catch (error) {
     failure = error
     state.error = error.message
-    state.outcome = state.outcome === 'closing' ? 'quit-failed' : 'move-failed'
+    state.outcome = state.outcome === 'checking' ? 'check-failed' : state.outcome === 'closing' ? 'quit-failed' : 'move-failed'
   } finally {
     const remaining = safeInspect()
-    if (!remaining || !appProcess(paths, remaining)) {
+    if (state.outcome !== 'check-failed' && (!remaining || !appProcess(paths, remaining))) {
       state.outcomeBeforeReopen = state.outcome
       state.outcome = 'reopening'
       const reopenDeadline = now() + reserve
@@ -2554,7 +2556,7 @@ async function bridgeStable(plan, handle, signature, inspect = null) {
       await mappedPath(plan.transcript) !== plan.canonical || await realpath(plan.canonical) !== plan.canonical) throw bridgeError('transcript changed')
 }
 
-async function bridgeRead(plan, handle, parse = true) {
+async function bridgeRead(plan, handle, parse = true, onRead) {
   const detail = await handle.stat({ bigint: true }), size = Number(detail.size), signature = statIdentity(detail)
   if (!Number.isSafeInteger(size)) throw bridgeError('transcript size is unsupported')
   const memory = operationMemory()
@@ -2594,6 +2596,7 @@ async function bridgeRead(plan, handle, parse = true) {
     }
     newline = chunk.at(-1) === 10
     at += bytesRead
+    if (onRead && at < size && at % (4 * 1024 * 1024) === 0) onRead(at)
   }
   if (length) consume(size)
   records.end()
@@ -2615,7 +2618,7 @@ async function bridgeSource(s, to, guard) {
   const recordIds = [...new Set(records.map(record => record.sessionId))].sort()
   const base = { transcript: s.transcript, canonical, sessionId: s.id, recordIds, dev: String(detail.dev), ino: String(detail.ino) }
   return bridgeFile(base, false, async handle => {
-    const state = await bridgeRead(base, handle, s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha)
+    const state = await bridgeRead(base, handle, s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha, guard.onRead)
     if (state.fingerprint !== s.transcriptFingerprint || s.contentSha && state.sha !== s.contentSha) throw new Error('source changed since inventory')
     const pointer = state.last?.bridgeSessionId ?? state.last?.bridge_session_id
     const destinationOwned = state.last?.ownerAccountUuid === to.account && state.last?.ownerOrganizationUuid === to.org
@@ -3754,7 +3757,10 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
       progress(report, 'retire', ++checkedSources, inv.sources.length)
     }
   }
-  report('finalize', 'preparing', { live: true })
+  const checks = plan.length * 4
+  let checked = 0
+  const advance = n => progress(report, 'finalize', checked += n, checks)
+  report('finalize', 'preparing', { live: true, completed: 0, total: checks })
   const carriers = new Map(receipt.sessions.map((row) => [row.targetId, row]))
   for (const target of stableTargets) if (!carriers.has(target.id)) carriers.set(target.id, target)
   liveWorkers = workers()
@@ -3767,6 +3773,7 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
     if (!carrierChecks.has(item.by)) carrierChecks.set(item.by, carrier?.targetId ? !(await targetChanges(carrier, liveWorkers, carrier.strategy !== 'rehome')).length : carrier ? await targetStable(carrier) : false)
     const valid = carrierChecks.get(item.by)
     if (!valid) invalid.add(item.by)
+    advance(1)
   }
   if (invalid.size) {
     for (const id of invalid) receipt.failed.push({ id, title: 'destination', error: 'destination changed before retirement, source kept', ...failureIdentity({ members: plan.filter(item => item.by === id && item.source).map(item => sourceRows.get(item.moved[0][0])) }) })
@@ -3779,6 +3786,7 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
     if (!row || !unchanged) {
       receipt.failed.push({ id: item.id, title: item.title, error: `${item.source ? 'source' : 'destination'} changed before retirement, kept`, ...(item.source && row ? failureIdentity(row) : {}) })
     } else readyPlan.push(await snapshotPlan(item))
+    advance(1)
   }
   plan = readyPlan
   if (!plan.length) return retained
@@ -3819,6 +3827,7 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
           await restoreItems(group)
           receipt.failed.push({ id: group[0].id, title: group[0].title, error: error.message, ...failureIdentity({ members: retiringRows(group) }) })
         }
+        advance(group.length)
       }
       return done
     }
@@ -4247,6 +4256,8 @@ const unitsOf = rows => {
   return [...Map.groupBy(rows, find).values()]
 }
 
+const moveWeight = row => 2 * 1024 * 1024 + (Number(row.transcriptFingerprint?.split(':')[2]) || 0)
+
 async function transfer(inv, to, paths, report, context = {}) {
   context = { ...context, at: context.existing?.receipt.at ?? context.at ?? stamp(), snapshots: new Map(), sources: inv.sources }
   const file = context.existing?.file ?? path.join(paths.state, `${context.at}.json`)
@@ -4273,6 +4284,7 @@ async function transfer(inv, to, paths, report, context = {}) {
     return { id: row.id, record: row.file, recordId: row.record.sessionId, title: row.title, ...family.from, release: 'scheduler', workers: [],
       sources: members.map(member => ({ id: member.id, file: member.file, ...family.from })) }
   })]
+  context.progressWork = { done: 0, total: inv.move.reduce((sum, row) => sum + moveWeight(row), 0) }
   const totals = { move: inv.move.length, verify: inv.move.length, retire: inv.sources.length }
   const completed = { move: 0, verify: 0, retire: 0 }, details = new Map()
   const unitReport = (final = false) => {
@@ -4281,7 +4293,7 @@ async function transfer(inv, to, paths, report, context = {}) {
       if (!extra?.live) { details.set(stage, text); return }
       if (Object.hasOwn(totals, stage)) {
         if (extra.total > 0) completed[stage] = before[stage] + extra.completed
-        if (extra.completed !== undefined && (stage === 'move' ? extra.total > 0 : final)) progress(report, stage, completed[stage], totals[stage], { activity: stage, sourceId: extra.sourceId, sourceLabel: extra.sourceLabel, moved: extra.moved })
+        if (extra.completed !== undefined && (stage === 'move' ? extra.total > 0 : final)) progress(report, stage, completed[stage], totals[stage], { activity: stage, sourceId: extra.sourceId, sourceLabel: extra.sourceLabel, moved: extra.moved, workFraction: extra.workFraction })
       } else if (final) report(stage, text, extra)
     }
   }
@@ -4489,11 +4501,15 @@ async function transferRecords(inv, to, paths, report, context = {}) {
     rehomeGuard.taskSessions.set(file, await taskSessions(file))
   }
   const landedRecordIds = new Set(to.sessions.map((session) => session.record.sessionId).filter(Boolean))
-  progress(report, 'move', 0, inv.move.length)
+  const work = context.progressWork
+  const placement = (count, bytes = 0) => progress(report, 'move', count, inv.move.length,
+    { workFraction: work.total ? Math.min(1, (work.done + bytes) / work.total) : 0 })
+  placement(0)
   const journal = inv.move.length ? await placementJournal(file, receipt, context.restart ? undefined : context.check) : null
   try {
     for (const [i, s] of inv.move.entries()) {
       context.check?.()
+      rehomeGuard.onRead = bytes => placement(i, bytes)
       const targetId = s.id
       const made = [path.join(to.dir, path.basename(s.file))]
       receipt.pending = { strategy: 'rehome', id: s.id, title: s.title, targetId, made, recordSha: null, creationRequired: true }
@@ -4520,7 +4536,8 @@ async function transferRecords(inv, to, paths, report, context = {}) {
       }
       receipt.pending = null
       await journal.save()
-      progress(report, 'move', i + 1, inv.move.length)
+      work.done += moveWeight(s)
+      placement(i + 1)
     }
   } finally { await journal?.close() }
   await journal?.compact()
@@ -5212,7 +5229,7 @@ function reporter(json) {
   let lastLive = 0
   return (stage, text, extra = {}) => {
     const now = Date.now()
-    const edge = stage === 'sessions' || extra.completed === 0 || extra.completed === extra.total
+    const edge = stage === 'sessions' || extra.completed === 0 && !extra.workFraction || extra.completed === extra.total
     if (extra.live && !edge && now - lastLive < 100) return
     if (extra.live) lastLive = now
     const fields = {
@@ -5220,6 +5237,7 @@ function reporter(json) {
       text,
       ...(extra.live ? { live: true } : {}),
       ...(extra.preparatory ? { preparatory: true } : {}),
+      ...(Number.isFinite(extra.workFraction) ? { workFraction: extra.workFraction } : {}),
       ...(typeof extra.activity === 'string' ? { activity: extra.activity } : {}),
       ...(typeof extra.sourceId === 'string' ? { sourceId: extra.sourceId } : {}),
       ...(typeof extra.sourceLabel === 'string' ? { sourceLabel: extra.sourceLabel } : {}),
