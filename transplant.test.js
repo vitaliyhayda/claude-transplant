@@ -3408,10 +3408,12 @@ test('bridge review final worker guard includes distinct Desktop aliases', async
 })
 
 test('bridge byte verification parses history only when inventory found metadata', async t => {
-  for (const mode of ['no bridge metadata', 'bridge metadata', 'shared transcript records']) await t.test(mode, async t => {
+  for (const mode of ['no bridge metadata', 'bridge metadata', 'cleared bridge', 'shared transcript records']) await t.test(mode, async t => {
     const bridge = mode !== 'no bridge metadata'
     const h = await bridgeFixture(), messages = branchEntries(48, SOURCE, 1).map(row => ({ ...row, message: { ...row.message, content: 'synthetic history '.repeat(128) } }))
-    await h.write(SOURCE, [...messages, ...(bridge ? [h.bridge] : [])])
+    const cleared = mode === 'cleared bridge'
+    const tail = cleared ? [{ type: 'bridge-session', sessionId: SOURCE, bridgeSessionId: '', lastSequenceNum: 0 }] : []
+    await h.write(SOURCE, [...messages, ...(bridge ? [h.bridge] : []), ...tail])
     if (mode === 'shared transcript records') {
       await h.record('P', id(777), rehomeRecord({ cliSessionId: SOURCE, forkedFromSessionId: `local_${SOURCE}` }))
       h.from = (await accounts(h.paths, [])).find(row => row.account === h.acct.P)
@@ -3426,7 +3428,8 @@ test('bridge byte verification parses history only when inventory found metadata
     try { result = await move(inv, h.to, h.paths) }
     finally { mock.mock.restore() }
     assert.equal(result.ok, true)
-    assert.equal(parsed, bridge ? messages.length : 0)
+    assert.equal(parsed, bridge && !cleared ? messages.length : 0)
+    if (cleared) assert.deepEqual(await readFile(h.transcript), before)
     assert.ok((await readFile(h.transcript)).subarray(0, before.length).equals(before))
   })
 })
@@ -4245,7 +4248,7 @@ test('recorded retained histories allow mirror cleanup without cloning task-owne
     let changedDuringAnalysis = false, transcriptReads = 0
     fs.readFile = async (file, ...args) => {
       const bytes = await originalRead(file, ...args)
-      if (file === row.targetTranscript && ++transcriptReads === 2 && scenario === 'uncached-analysis') {
+      if (file === row.targetTranscript && ++transcriptReads === 1 && scenario === 'uncached-analysis') {
         await h.write(SOURCE, [entry('user', 777, null, SOURCE)])
         changedDuringAnalysis = true
       }
@@ -4263,7 +4266,8 @@ test('recorded retained histories allow mirror cleanup without cloning task-owne
     let result
     try { result = await finishPending(h.paths, { cloud }) }
     finally { fs.readFile = originalRead; fs.stat = originalStat; syncBuiltinESMExports() }
-    assert.equal(changedDuringAnalysis, scenario.endsWith('-analysis'))
+    if (scenario === 'uncached-analysis') assert.equal(transcriptReads, 1)
+    assert.equal(changedDuringAnalysis, scenario.endsWith('-analysis'), scenario)
     const final = ['retained', 'unrecorded', 'malformed'].includes(scenario)
     assert.equal(result.ok, final, scenario)
     assert.equal(result.complete, final, scenario)
@@ -9183,7 +9187,7 @@ test('a bridge marker without a recognized id remains conservatively bridged', a
   assert.deepEqual(inv.move[0].bridgeIds, [])
 })
 
-test('the planning cache skips unchanged analysis but never authorizes a move', async () => {
+test('the planning cache skips unchanged analysis but never authorizes a move', async t => {
   const h = await home()
   const teamDir = path.join(h.paths.records, h.acct.P, h.org.T)
   await mkdir(teamDir, { recursive: true })
@@ -9198,11 +9202,24 @@ test('the planning cache skips unchanged analysis but never authorizes a move', 
     }
   }
   const selected = await pick()
+  const read = fs.readFile
+  let loads = 0
+  const spy = t.mock.method(fs, 'readFile', (file, ...args) => {
+    if (file === transcript) loads++
+    return read(file, ...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports() })
   const cold = await inventory([selected.from], selected.to, h.paths, () => {}, { writeCache: true })
   assert.ok(cold.cacheStats.historyMisses > 0)
   const cache = JSON.parse(await readFile(path.join(h.paths.state, 'cache.json'), 'utf8'))
   assert.ok(Object.values(cache.histories).every((row) => typeof row.value.result.contentSha === 'string'))
-  const warm = await inventory([selected.from], selected.to, h.paths)
+  assert.equal(loads, 1)
+  const cacheFile = path.join(h.paths.state, 'cache.json')
+  const original = await stat(cacheFile)
+  const warm = await inventory([selected.from], selected.to, h.paths, () => {}, { writeCache: true })
+  assert.equal(loads, 1)
+  assert.equal((await stat(cacheFile)).ino, original.ino)
   assert.ok(warm.cacheStats.historyHits > 0)
   assert.equal(warm.cacheStats.historyMisses, 0)
   assert.ok(warm.cacheStats.manifestHits > 0)

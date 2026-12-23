@@ -696,6 +696,7 @@ async function openAnalysisCache(paths, writable) {
     file,
     writable,
     data: valid ? stored : emptyCache(),
+    dirty: !valid,
     used: { histories: new Set(), manifests: new Set(), remote: new Set() },
     fingerprints: new Map(),
     stats: { historyHits: 0, historyMisses: 0, manifestHits: 0, manifestMisses: 0, remoteHits: 0, remoteMisses: 0 }
@@ -729,11 +730,12 @@ function cacheLookup(cache, bucket, key, signature) {
 
 function cacheStore(cache, bucket, key, signature, value) {
   cache.used[bucket].add(key)
+  cache.dirty = true
   cache.data[bucket][key] = { signature, value }
 }
 
 async function saveAnalysisCache(cache) {
-  if (!cache.writable) return
+  if (!cache.writable || !cache.dirty && Object.keys(cacheNames).every(bucket => Object.keys(cache.data[bucket]).every(key => cache.used[bucket].has(key)))) return
   const kept = (bucket) => Object.fromEntries([...cache.used[bucket]].flatMap((key) => cache.data[bucket][key] ? [[key, cache.data[bucket][key]]] : []))
   await mkdir(path.dirname(cache.file), { recursive: true })
   await saveJson(cache.file, {
@@ -1421,12 +1423,13 @@ export function transcriptRecords(consume, reject = () => {}, check = () => {}) 
   }
 }
 
-export async function scan(file) {
+export async function scan(file, entries = null) {
   const raw = await readFile(file, 'utf8')
   const ids = []
   const forked = new Map()
   let invalid = 0
   const records = transcriptRecords(e => {
+    if (entries && e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
     if (!message(e)) return
     ids.push(e.uuid)
     if (typeof e.forkedFrom?.messageUuid === 'string') forked.set(e.uuid, e.forkedFrom)
@@ -1436,16 +1439,11 @@ export async function scan(file) {
   return { file, sha: sha(raw), ids, forked, invalid }
 }
 
-async function load(file) {
-  const raw = await readFile(file, 'utf8')
+async function load(file, scans = null) {
   const entries = []
-  let invalid = 0
-  const records = transcriptRecords(e => {
-    if (e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
-  }, () => { invalid++ })
-  for (const line of raw.split('\n')) { productive(); records.write(line) }
-  records.end()
-  return { sha: sha(raw), entries, invalid }
+  const result = await scan(file, entries)
+  scans?.set(file, result)
+  return { sha: result.sha, entries, invalid: result.invalid }
 }
 
 const without = (entry, keys) => {
@@ -2007,11 +2005,12 @@ async function history(id, transcript, ctx, cwd = '') {
     const prior = await priorHistory(ctx.cache, cacheKey)
     if (prior) return prior
   }
+  await fingerprint(transcript, ctx.cache)
+  const data = await load(transcript, ctx.scans)
   const lineage = await origins(id, ctx, cwd)
   const dependencyRows = ctx.cache
     ? await Promise.all([...lineage.dependencies].sort().map(async (file) => [file, await fingerprint(file, ctx.cache)]))
     : []
-  const data = await load(transcript)
   const normalized = normalize(data.entries)
   const origin = lineage.origin
   const events = new Map(), seen = new Set()
@@ -2321,14 +2320,14 @@ async function retainedHistories(target, ctx, options, owners, enabled) {
       const canonicalTranscript = await mappedPath(transcript)
       const before = await artifactStat(canonicalTranscript)
       const detail = await history(id, transcript, ctx, desktopRecordOf(target).cwd)
-      if (!detail.comparable || (await artifactStat(canonicalTranscript)).signature !== before.signature || sha(await readRegular(canonicalTranscript, before.signature)) !== detail.contentSha || await mappedPath(transcript) !== canonicalTranscript) continue
+      if (!detail.comparable) continue
       const native = [...Map.groupBy(detail.bridgeOwners, owner => owner.id).values()].flatMap(copies => {
         const owner = copies[0]
         return copies.length === 1 && owner.id && owner.sessionId === id && owners.some(source => sameAccount(owner, source)) ? [owner] : []
       })
       const bindings = [...native, ...(options.cloudBridgeIds?.get(id) ?? []).map(remoteId).filter(Boolean).map(id => ({ id, account: options.cloud?.account, org: options.cloud?.org }))]
       const bridgeIds = [...new Set(bindings.map(owner => owner.id))]
-      if (!bridgeIds.length) continue
+      if (!bridgeIds.length || (await artifactStat(canonicalTranscript)).signature !== before.signature || sha(await readRegular(canonicalTranscript, before.signature)) !== detail.contentSha || await mappedPath(transcript) !== canonicalTranscript) continue
       target.bridgeIds = [...new Set([...(target.bridgeIds ?? []), ...bridgeIds])]
       ;(target.retainedHistories ??= []).push({ transcript, canonicalTranscript, fingerprint: before.signature, contentSha: detail.contentSha, conversation: detail.conversation, bindings })
     } catch {}
@@ -2564,7 +2563,9 @@ async function bridgeRead(plan, handle, parse = true, onRead) {
   if (!Number.isSafeInteger(size)) throw bridgeError('transcript size is unsupported')
   const memory = operationMemory()
   const hash = createHash('sha256'), prefix = createHash('sha256'), tail = []
-  const buffer = Buffer.alloc(64 * 1024), limit = Buffer.byteLength(plan.bytes ?? '')
+  const chunkSize = Math.min(size, 1024 * 1024)
+  memory.check(chunkSize)
+  const buffer = Buffer.alloc(chunkSize), limit = Buffer.byteLength(plan.bytes ?? '')
   let parts = [], length = 0, last = null, prefixLast = null, invalid = false, newline = false
   const records = transcriptRecords((entry, end) => {
     if (entry?.type === 'bridge-session' && entry.sessionId === plan.sessionId) {
@@ -2591,8 +2592,13 @@ async function bridgeRead(plan, handle, parse = true, onRead) {
     if (parse) {
       let start = 0
       for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
-        parts.push(Buffer.from(chunk.subarray(start, end))); length += end - start
-        consume(at + end)
+        if (!parts.length) {
+          memory.check((end - start) * 4)
+          records.write(chunk.toString('utf8', start, end), at + end)
+        } else {
+          parts.push(chunk.subarray(start, end)); length += end - start
+          consume(at + end)
+        }
         start = end + 1
       }
       if (start < bytesRead) { parts.push(Buffer.from(chunk.subarray(start))); length += bytesRead - start }
@@ -2621,7 +2627,14 @@ async function bridgeSource(s, to, guard) {
   const recordIds = [...new Set(records.map(record => record.sessionId))].sort()
   const base = { transcript: s.transcript, canonical, sessionId: s.id, recordIds, dev: String(detail.dev), ino: String(detail.ino) }
   return bridgeFile(base, false, async handle => {
-    const state = await bridgeRead(base, handle, s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha, guard.onRead)
+    let parse = s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha
+    if (parse) {
+      const clear = Buffer.from(`\n${jsonText(bridgeClear(s.id), 0)}`)
+      const tail = Buffer.alloc(clear.length)
+      const offset = Number(detail.size) - tail.length
+      if (offset >= 0 && (await handle.read(tail, 0, tail.length, offset)).bytesRead === tail.length && tail.equals(clear)) parse = false
+    }
+    const state = await bridgeRead(base, handle, parse, guard.onRead)
     if (state.fingerprint !== s.transcriptFingerprint || s.contentSha && state.sha !== s.contentSha) throw new Error('source changed since inventory')
     const pointer = state.last?.bridgeSessionId ?? state.last?.bridge_session_id
     const destinationOwned = state.last?.ownerAccountUuid === to.account && state.last?.ownerOrganizationUuid === to.org

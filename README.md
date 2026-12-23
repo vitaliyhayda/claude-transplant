@@ -264,6 +264,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 |---|---|
 | Treat all work before a restart as one scan | The indicator stayed at 34% through 590 placements. Rechecking, moving, verifying and retiring records now advance separately |
 | Give each transcript the same weight | The first 25 records accounted for 51% of the bytes in one batch. Seven replays favored transcript size plus a fixed allowance per record |
+| Parse the same transcript separately for messages and fork history | One pass supplies both. Placement still checks the live file, even when its last line clears a Remote Control link |
 | Assume a new Remote Control link inherits its Desktop title | A new link can show a machine name or a local address even when Desktop and the transcript both have the right title |
 | Compile the menu bar app on every version bump | A version-only update can refresh the bundled CLI and version without rebuilding identical Swift code |
 | Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, AppKit crashed during attributed text sizing in the menu icon drawing callback mid-move. The icon now draws precomputed digit and percent outlines |

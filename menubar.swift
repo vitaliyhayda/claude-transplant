@@ -1264,8 +1264,13 @@ final class Model: ObservableObject {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: node(config.node))
         process.arguments = config.arguments(args)
-        if args.contains("--from") || args.first == "finish" { process.qualityOfService = .userInitiated }
-        launch(process, timeout: args.first == "accounts", line: line, done: done)
+        let manual = args.contains("--from") || args.first == "finish"
+        if manual { process.qualityOfService = .userInitiated }
+        let activity = manual ? ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Moving Claude sessions") : nil
+        launch(process, timeout: args.first == "accounts", line: line) { status, error in
+            if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            done(status, error)
+        }
     }
 
     private let claudeID = "com.anthropic.claudefordesktop"
