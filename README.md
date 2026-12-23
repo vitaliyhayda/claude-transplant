@@ -88,7 +88,7 @@ To    ↑↓ move · enter confirm
 | `claude-transplant` | pick From and To, move, print a receipt |
 | `--dry-run` | plan only, write nothing |
 | `undo` | restore the last move, refused if a moved session changed or is still open, a new fork needs its parent, or a source can't be restored |
-| `accounts` | list accounts |
+| `accounts` | list accounts, may read identity and organization memberships from claude.ai using Desktop's cookie database and Safe Storage in Keychain |
 | `menubar` | install the menubar app, `--snapshot <png>` renders the live panel, `--remove` uninstalls |
 | `--from <match> --to <match>` | skip the picker, repeat `--from`, match on email, org name, or uuid prefix |
 | `--cloud` | reconcile the active source's Remote Control copies, queue the rest |
@@ -98,6 +98,9 @@ To    ↑↓ move · enter confirm
 
 CLI account selectors match whitespace-separated terms. Use the account UUID followed by the organization UUID for an
 exact destination. A display label's middle dot is not part of the searchable account identity.
+`--from` ignores empty folders left by an account switch. A stray folder with sessions can still be a source.
+
+If the CLI says `Move stopped`, it reports how many unmoved sessions remain in the sources. Run `claude-transplant keep-local` to keep the completed moves and leave those sessions in place, or `claude-transplant undo` to reverse the move. Keep-local reports the distinct sessions left in the sources, including cancelled held work.
 
 ## What each command touches
 
@@ -105,11 +108,12 @@ Every command may write the tool's own folder, `~/Library/Application Support/cl
 
 | Command | Beyond the tool's own folder |
 |---|---|
-| `accounts`, `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
+| `accounts` | may read Desktop's cookie database and Safe Storage key from macOS Keychain to fetch identity and organization memberships from claude.ai, as does the panel |
+| `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
 | `restart` without a token | nothing beyond the recovery above |
 | move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts |
 | `--restart-approved <token>` | quits and reopens Claude Desktop around the operation |
-| a move with `--cloud`, and `finish`, `sweep`, `undo`, or `restart` while the receipt has pending or staged cloud work | Desktop's claude.ai session read from Keychain in memory, network to `claude.ai` only, Remote Control copies archived or restored there |
+| a move with `--cloud`, and `finish`, `sweep`, `undo`, or `restart` while the receipt has pending or staged cloud work | Desktop's cookie database and Safe Storage key from macOS Keychain, cookies decrypted in memory, network to `claude.ai` only, source Remote Control copies checked and archived or restored there |
 | `menubar`, `menubar --remove` | the app bundle in the tool's folder and a LaunchAgent under `~/Library/LaunchAgents` |
 | Move in the menubar | the same as a move with `--cloud` |
 | Update in the menubar | a version request to `registry.npmjs.org` at launch and every 6 hours, and on click the same as `npx --prefer-online claude-transplant@X menubar` |
@@ -147,7 +151,7 @@ Shorter answers:
 
 - Does a move use tokens or talk to a model? No. Continuing a moved session costs the same as resuming any session after a break, because the prompt cache is per organization and a switch misses it either way.
 - Which plans and accounts work? Any plan that runs Claude Code in Claude Desktop, Pro, Max, Team, or Enterprise. Two organizations on one email, a Team seat next to a personal plan, are two sidebars and both are supported.
-- Is anything uploaded or read from Keychain? Only with `--cloud`, which the menubar's Move always passes. Desktop's claude.ai session is then read from Keychain in memory, sent only to claude.ai to reconcile Remote Control copies, and never stored.
+- Is anything uploaded or read from Keychain? Local CLI moves use no network or Keychain unless they must recover pending cloud work. The `accounts` command and panel may use Desktop's cookie database and Safe Storage key in macOS Keychain to read identity and organization memberships from claude.ai. Source cloud checks, enabled by `--cloud` and the panel's Move, use the same login to read Remote Control metadata and history and archive verified source copies. Pending cloud work and Undo can also use that login. Cookies are decrypted only in memory, sent only to claude.ai, and never stored by this tool. Local transcripts are not uploaded.
 - Does the CLI or the VS Code extension have this problem? The CLI does not, `claude --resume` reads the shared transcripts regardless of login. The VS Code extension keeps its own session index, untested and not handled here.
 - What about Claude chats and Projects? Those live on claude.ai per organization and are not touched.
 - Can I do it by hand? For task-free sessions, quit Desktop, move the record file into the other account's organization folder, then reopen Desktop. Do it only while Desktop is closed, it rewrites records it has open from memory.
@@ -222,7 +226,7 @@ Safety:
 - source cloud checks: sources whose cloud cleanup still waits, usually for another login
 - newer cloud sessions: created after Move, left for the next move
 
-Accounts are labeled from `~/.claude.json` and its backups, `~/.claude*` profile directories, `~/.claude-switch/accounts/*` and Desktop's agent-mode records. An account or organization that only ever signed in to Desktop gets its email and organization names from claude.ai while Desktop is signed in to it, saved in `logins.json` next to the receipts. Personal-plan organizations show as Personal, and an account with no known email shows a uuid prefix.
+Accounts are labeled from `~/.claude.json` and its backups, `~/.claude*` profile directories, `~/.claude-switch/accounts/*` and Desktop's agent-mode records. When local identity or membership information is missing, `accounts` and the panel may read Desktop's cookie database and Safe Storage key from macOS Keychain to fetch identity and organization memberships from claude.ai. Email, organization names and memberships are saved in `logins.json` next to the receipts. This lookup does not read session history or archive Remote Control copies. Personal-plan organizations show as Personal, and an account with no known email shows a uuid prefix.
 
 When you switch accounts, Desktop opens the new organization a second before it switches the account, and that moment leaves an empty folder for the old account inside the new organization. Desktop never shows sessions there. An organization outside the account's claude.ai memberships, or a Personal organization another login owns, is such a stray. The panel hides an empty stray, tags one that holds sessions so you can move them out, and never offers a stray as the destination.
 
@@ -244,6 +248,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 
 | Tried | Result |
 |---|---|
+| Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, AppKit crashed during attributed text sizing in the menu icon drawing callback mid-move. The icon now draws precomputed digit and percent outlines |
+| Derive a stopped move from every remaining local refusal | An exhausted pre-quit failure can succeed on continuation while an unrelated informational refusal remains. New stopped receipts track the exhausted local failure keys and prune resolved keys, while older receipts keep their original behavior |
 | Change ownership on the server | No API reassigns a session |
 | `claude --fork-session` | Copies only the compacted chain and grows disk use |
 | Copy an existing local transcript | The pool is already shared, a copy only costs disk |
@@ -281,11 +287,14 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 
 | claude-transplant | macOS | Claude Desktop | Claude Code | Tested |
 |---|---|---|---|---|
+| 4.3.0 | 27.2.1 | 19.56994.0 | 2.1.354 | 2026-12-22 |
 | 4.2.2 | 27.0.1 | 5.11492.5 | 2.1.325 | 2026-11-14 |
 | 4.2.0 | 27.0.1 | 4.4212.0 | 2.1.309 | 2026-10-30 |
 | 4.1.6 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-29 |
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
+
+The 4.3.0 preview moved 641 sessions and 13 linked tasks through the bundled CLI. Desktop reopened on 19.56994.1 with Claude Code 2.1.355. The menu bar percentages were tested with offscreen renders.
 
 4.1.5 and 4.1.6 were validated with synthetic fixtures and read-only code inspection, without a new live move. 4.2.0 moved 499 sessions to another account and back through the menubar, and its final panel was checked with state tests and renders of live data.
 

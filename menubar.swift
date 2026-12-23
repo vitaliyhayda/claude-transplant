@@ -821,7 +821,7 @@ final class Model: ObservableObject {
                 note = prefix + (notMoved > 0 ? quantity(notMoved, "session remains.", "sessions remain.") + " " : "") + (event.reason ?? "The last move was interrupted. Check Details before continuing.")
             } else if !(event.pendingUndo ?? []).isEmpty {
                 note = (event.undoPartial == true ? "Undo is partly done." : "Undo is waiting.") + " Sign Claude into \(event.pendingUndo!.joined(separator: " or ")), then press Finish undo."
-            } else if event.keptLocal != nil || event.heldCancelled != nil {
+            } else if event.partial != true && (event.keptLocal != nil || event.heldCancelled != nil) {
                 note = prefix + "Stopped here. Remaining \(operationArgs.contains("--leave-check") ? "source checks" : "work") cancelled."
             } else if let held = event.heldCount, held > 0 {
                 note = prefix + (event.heldAutomatic == true ? "\(held) open \(held == 1 ? "chat moves after it goes" : "chats move after they go") idle, or now with a restart." : "\(held) more \(held == 1 ? "needs" : "need") Claude to restart.")
@@ -1670,25 +1670,36 @@ struct MenuLabel: View {
     let symbol: String
     let badge: String
 
+    private func badgePath(in size: NSSize) -> NSBezierPath? {
+        guard !badge.isEmpty else { return nil }
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        let characters = Array(badge.utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return nil }
+        let path = NSBezierPath()
+        path.move(to: .zero)
+        path.append(withCGGlyphs: glyphs, count: glyphs.count, in: font)
+        let bounds = path.bounds
+        guard !bounds.isEmpty else { return nil }
+        var transform = AffineTransform(translationByX: size.width / 2, byY: size.height / 2)
+        transform.scale(x: min(1, (size.width - 1) / bounds.width), y: 1)
+        transform.translate(x: -bounds.midX, y: -bounds.midY)
+        path.transform(using: transform)
+        return path
+    }
+
     var image: NSImage {
-        let size = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)!.size
-        let image = NSImage(size: size, flipped: false) { rect in
-            if badge.isEmpty {
-                let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!
+        let arrows = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)!
+        let path = badgePath(in: arrows.size)
+        let image = NSImage(size: arrows.size, flipped: false) { rect in
+            if let path {
+                NSColor.black.setFill()
+                path.fill()
+            } else {
+                let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? arrows
                 let scale = min(rect.width / glyph.size.width, rect.height / glyph.size.height)
                 let width = glyph.size.width * scale, height = glyph.size.height * scale
                 glyph.draw(in: NSRect(x: (rect.width - width) / 2, y: (rect.height - height) / 2, width: width, height: height))
-            } else {
-                let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-                let text = NSAttributedString(string: badge, attributes: [.font: font, .foregroundColor: NSColor.black])
-                let measured = text.size()
-                let scale = min(1, (rect.width - 1) / measured.width)
-                guard let context = NSGraphicsContext.current?.cgContext else { return false }
-                context.saveGState()
-                context.translateBy(x: (rect.width - measured.width * scale) / 2, y: (rect.height - measured.height) / 2)
-                context.scaleBy(x: scale, y: 1)
-                text.draw(at: .zero)
-                context.restoreGState()
             }
             return true
         }
