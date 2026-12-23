@@ -17,6 +17,7 @@ struct Account: Decodable, Identifiable {
     var identityState: String? = nil
     var pendingAction: String? = nil
     var pendingWaiting: [HeldRecord]? = nil
+    var phoneTitleKey: String? = nil
     var receiptMoved: Int? = nil
     var receiptDestination: String? = nil
     var receipt: String? = nil
@@ -340,6 +341,8 @@ final class Model: ObservableObject {
     @Published var symbol = "arrow.left.arrow.right"
     @Published var running = false
     @Published private(set) var sweeping = false
+    private var phoneCheck: (key: String, next: Date)?
+    @Published private var phoneNotice: String?
     @Published private(set) var sourceActivity: Event?
     private var queued: (() -> Void)?
     private var followUp: (() -> Void)?
@@ -349,7 +352,8 @@ final class Model: ObservableObject {
     private var notifyWhenDone = false
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     @Published private(set) var newer: String?
-    @Published private(set) var updating = false
+    @Published private(set) var updateProgress: (version: String, step: String, since: Date)?
+    var updating: Bool { updateProgress != nil }
     @Published var skipRestartWarning = UserDefaults.standard.bool(forKey: "skipRestartWarning")
     enum ClaudeLaunch { case starting, opened, failed }
     @Published private(set) var claudeLaunch: ClaudeLaunch?
@@ -468,12 +472,17 @@ final class Model: ObservableObject {
         process.executableURL = URL(fileURLWithPath: folder + "/npx")
         process.arguments = ["-y", "--prefer-online", "claude-transplant@" + version, "menubar"]
         process.environment = ProcessInfo.processInfo.environment.merging(["PATH": folder + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")]) { $1 }
-        updating = true
+        process.qualityOfService = .userInitiated
+        updateProgress = (version, "Finishing the background check", Date())
         note = "Updating to \(version)."
         let install: () -> Void = { [weak self] in
-            self?.launch(process) { [weak self] status, error in
+            guard let self else { return }
+            updateProgress?.step = "Getting the update"
+            launch(process, line: { [weak self] line in
+                if line == "Building menu bar app" || line == "Installing menu bar app" { self?.updateProgress?.step = line }
+            }) { [weak self] status, error in
                 guard let self else { return }
-                updating = false
+                updateProgress = nil
                 note = status == 0 ? "" : "Update to \(version) failed."
                 if status != 0 { lines.append(("reason", error)) }
             }
@@ -575,7 +584,8 @@ final class Model: ObservableObject {
         return "waiting"
     }
     var detailLines: [(String, String)] {
-        let recovery = recoveryProblem.map { $0.code == "OLDER_MOVE" ? [("receipt", $0.receipt)] : [("recovery", $0.error.sentence), ("receipt", $0.receipt), ("after repair", "Run claude-transplant finish after correcting the conflict.")] } ?? []
+        let problems = recoveryProblem.map { $0.code == "OLDER_MOVE" ? [("receipt", $0.receipt)] : [("recovery", $0.error.sentence), ("receipt", $0.receipt), ("after repair", "Run claude-transplant finish after correcting the conflict.")] } ?? []
+        let recovery = problems + (phoneNotice.map { [("phone", $0)] } ?? [])
         let next = pendingAccounts.filter { $0.id != statusAccount?.id }.map { ("next", pendingText($0)) }
         if !lines.isEmpty { return recovery + lines + left }
         if !receiptSummaries.isEmpty { return recovery + next + receiptSummaries.flatMap(summaryLines) + left + pendingAccounts.flatMap { ($0.pendingWaiting ?? []).map { ("open", $0.title) } } }
@@ -733,8 +743,29 @@ final class Model: ObservableObject {
         recoveryBlocked = false
     }
 
+    private func checkPhoneNames() {
+        guard canMutate, !sweeping, let key = accounts.first(where: { $0.active == true })?.phoneTitleKey,
+              phoneCheck?.key != key || (phoneCheck?.next ?? .distantPast) <= Date() else { return }
+        struct Reply: Decodable { let key: String?; let restored: Int }
+        phoneCheck = (key, Date().addingTimeInterval(300))
+        sweeping = true
+        var result: Reply?
+        run(["phone-names", "--json"], line: { line in
+            result = try? JSONDecoder().decode(Reply.self, from: Data(line.utf8))
+        }) { [weak self] status, _ in
+            guard let self else { return }
+            sweeping = false
+            phoneNotice = nil
+            if status != 0 || result == nil { phoneNotice = "Could not verify phone names. Check Remote Control." }
+            else if let result, result.key == key, result.restored > 0 {
+                phoneNotice = quantity(result.restored, "phone name restored.", "phone names restored.")
+            }
+            if let next = queued { queued = nil; next() }
+        }
+    }
+
     func refresh() {
-        guard !refreshing, !running, !sweeping else { return }
+        guard !refreshing, !running, !sweeping, !updating else { return }
         refreshing = true
         var text = ""
         run(["accounts", "--json"], line: { text += $0 }) { [weak self] status, _ in
@@ -755,8 +786,10 @@ final class Model: ObservableObject {
             } else if pendingAccounts.isEmpty && symbol == "clock.arrow.circlepath" { symbol = "arrow.left.arrow.right" }
             let identity = list.filter { $0.active == true }.map(\.id).joined(separator: ",")
             let changed = identity != activeIdentity
+            if changed { phoneNotice = nil; phoneCheck = nil }
             activeIdentity = identity
             if !snapshot && (changed || panelOpen || !pendingAccounts.isEmpty) { sweep() }
+            else if !snapshot { checkPhoneNames() }
         }
     }
 
@@ -1074,7 +1107,7 @@ final class Model: ObservableObject {
                 if let next = queued {
                     queued = nil
                     next()
-                }
+                } else if !snapshot { checkPhoneNames() }
             }
             if result?.code == "LOCK_BUSY" { return }
             let problem = result?.error.flatMap { $0.isEmpty ? nil : $0 } ?? (status != 0 || result?.ok != true ? (error.isEmpty ? "Background check did not complete" : error) : nil)
@@ -1505,8 +1538,23 @@ struct Panel: View {
                     .accessibilityLabel("Reset").help("Clear account selections").disabled(model.running || model.updating || !model.movable)
             }
             accountBoard.disabled(!model.canMutate || !model.movable)
-            if !model.displaySummary.isEmpty || model.visibleCompletion != nil { Divider() }
-            if model.running {
+            if model.updating || !model.displaySummary.isEmpty || model.visibleCompletion != nil { Divider() }
+            if let update = model.updateProgress {
+                HStack(spacing: 10) {
+                    TimelineView(.animation(minimumInterval: 1.0 / 24)) { tick in
+                        Circle().trim(from: 0, to: 0.75)
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .frame(width: 16, height: 16)
+                            .rotationEffect(.degrees(tick.date.timeIntervalSince(update.since) * 360))
+                    }.accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Updating to \(update.version)").font(.callout.weight(.medium))
+                        Text(update.step).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(update.since, style: .timer).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                }
+            } else if model.running {
                 Bar(value: model.moveProgress.value)
                 Text(model.moveProgress.detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
             } else {

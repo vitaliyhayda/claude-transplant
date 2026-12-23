@@ -61,8 +61,19 @@ From this repo instead of npm: `npx github:vitaliyhayda/claude-transplant` (appe
 - Held sessions move once their workers stop. Cloud cleanup retries under the signed-in login, and cleanup for another login waits for that sign-in unless Leave old copies and move skips it. While Claude starts, the panel says Waiting for Claude instead of asking you to sign in.
 - Starts at login and shows estimated progress. Large transcripts advance the percentage as they are read. The session count changes only after a record is processed.
 - After a successful Move or Finish that places sessions, the panel opens Claude in the background if it is closed. If opening fails, click Open Claude. That button never repeats the transfer. Pending cloud checks are shown separately.
+- Updates show the current step and elapsed time. A version change can reuse the installed binary when the Swift source, architecture and binary still match. The first upgrade from an older app still shows its old update screen.
 - Bundles its own CLI, so rerun `menubar` after upgrading.
 - The app binary's `--demo <dir>` renders the frames of the animation above.
+
+### Phone names after a move
+
+After a menu bar move, sign in to the destination in Desktop and enable Remote Control. The menu bar checks new connections for the latest verified move even with the panel closed. It uses the Desktop title when the phone shows a generated name. Details reports restored names or a failed check.
+
+This applies to new moves made with the menu bar or `--cloud`. Local-only moves and older receipts stay untouched. A single new Remote Control ID must match the moved Desktop record, account and organization. The Desktop title must still match the receipt.
+
+Claude does not always identify a generated name. The app also recognizes placeholders based on this Mac's hostname or `mac-lan`, and short labels followed by a local address such as `Q42 on 127.0.0.1:8080`. A name you chose that looks like a placeholder can match on the first check. After that, manual edits on the same link stay put.
+
+For a manual check, run `claude-transplant phone-names --dry-run` to count candidates, then `claude-transplant phone-names` to apply. The app records a bridge before sending its title, checks the result and never repeats a rename for that link on the same receipt. If confirmation fails, check the phone. Undo does not revert remote titles.
 
 ## CLI
 
@@ -92,7 +103,8 @@ To    ↑↓ move · enter confirm
 | `accounts` | list accounts, may read identity and organization memberships from claude.ai using Desktop's cookie database and Safe Storage in Keychain |
 | `menubar` | install the menubar app, `--snapshot <png>` renders the live panel, `--remove` uninstalls |
 | `--from <match> --to <match>` | skip the picker, repeat `--from`, match on email, org name, or uuid prefix |
-| `--cloud` | reconcile the active source's Remote Control copies, queue the rest |
+| `phone-names` | restore eligible Remote Control names for the latest move, `--dry-run` counts candidates |
+| `--cloud` | reconcile the active source's Remote Control copies, queue the rest and enable destination phone name checks |
 | `--json` | one event per line |
 
 `finish`, `sweep`, `restart`, `keep-local`, `--move-only` and `--restart-approved` handle held work, cloud checks and restarts. `claude-transplant --help` describes each.
@@ -115,6 +127,7 @@ Every command may write the tool's own folder, `~/Library/Application Support/cl
 | move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts |
 | `--restart-approved <token>` | quits and reopens Claude Desktop around the operation |
 | a move with `--cloud`, and `finish`, `sweep`, `undo`, or `restart` while the receipt has pending or staged cloud work | Desktop's cookie database and Safe Storage key from macOS Keychain, cookies decrypted in memory, network to `claude.ai` only, source Remote Control copies checked and archived or restored there |
+| `phone-names` and automatic phone name checks | use Desktop's login to read destination Remote Control metadata from claude.ai and send a matching Desktop title. The dry run only reads metadata |
 | `menubar`, `menubar --remove` | the app bundle in the tool's folder and a LaunchAgent under `~/Library/LaunchAgents` |
 | Move in the menubar | the same as a move with `--cloud` |
 | Update in the menubar | a version request to `registry.npmjs.org` at launch and every 6 hours, and on click the same as `npx --prefer-online claude-transplant@X menubar` |
@@ -152,7 +165,7 @@ Shorter answers:
 
 - Does a move use tokens or talk to a model? No. Continuing a moved session costs the same as resuming any session after a break, because the prompt cache is per organization and a switch misses it either way.
 - Which plans and accounts work? Any plan that runs Claude Code in Claude Desktop, Pro, Max, Team, or Enterprise. Two organizations on one email, a Team seat next to a personal plan, are two sidebars and both are supported.
-- Is anything uploaded or read from Keychain? Local CLI moves use no network or Keychain unless they must recover pending cloud work. The `accounts` command and panel may use Desktop's cookie database and Safe Storage key in macOS Keychain to read identity and organization memberships from claude.ai. Source cloud checks, enabled by `--cloud` and the panel's Move, use the same login to read Remote Control metadata and history and archive verified source copies. Pending cloud work and Undo can also use that login. Cookies are decrypted only in memory, sent only to claude.ai, and never stored by this tool. Local transcripts are not uploaded.
+- Is anything uploaded or read from Keychain? Local CLI moves use no network or Keychain unless they must recover pending cloud work. The `accounts` command and panel may use Desktop's cookie database and Safe Storage key in macOS Keychain to read identity and organization memberships from claude.ai. Source cloud checks, enabled by `--cloud` and the panel's Move, use the same login to read Remote Control metadata and history and archive verified source copies. Pending cloud work and Undo can also use that login. Automatic phone name checks and `phone-names` use it to read destination metadata and send Desktop titles for eligible links. Cookies are decrypted only in memory, sent only to claude.ai, and never stored by this tool. Local transcripts are not uploaded.
 - Does the CLI or the VS Code extension have this problem? The CLI does not, `claude --resume` reads the shared transcripts regardless of login. The VS Code extension keeps its own session index, untested and not handled here.
 - What about Claude chats and Projects? Those live on claude.ai per organization and are not touched.
 - Can I do it by hand? For task-free sessions, quit Desktop, move the record file into the other account's organization folder, then reopen Desktop. Do it only while Desktop is closed, it rewrites records it has open from memory.
@@ -237,7 +250,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 <summary>Rules</summary>
 
 - Rehome local history or refuse. Never duplicate a local transcript, never merge histories.
-- Chat messages and sidecars stay intact. The one transcript write appends Claude Code's own empty Remote Control pointer, so a stale pointer from the old account can't hide the session's title. A destination-owned pointer stays, SSH mirrors are left alone, recovery only appends, and Undo leaves later transcript edits and newer pointers alone. It needs no `--cloud`.
+- Chat messages and sidecars stay intact. The one transcript write appends Claude Code's own empty Remote Control pointer, so a moved session can establish a new link. A new connection can still receive a generated name. A destination-owned pointer stays, SSH mirrors are left alone, recovery only appends, and Undo leaves later transcript edits and newer pointers alone. It needs no `--cloud`.
 - A move to another account or organization drops the source account's saved error (`error`, `errorAt`, `priorErrorMark`) from the placed record. The quarantined original keeps it for Undo.
 - Automatic retries cover the receipt's named work only. They never start a restart, store credentials, or create destination bridges.
 - One JavaScript file, no dependencies, Node 22. The menubar is one Swift file.
@@ -251,6 +264,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 |---|---|
 | Treat all work before a restart as one scan | The indicator stayed at 34% through 590 placements. Rechecking, moving, verifying and retiring records now advance separately |
 | Give each transcript the same weight | The first 25 records accounted for 51% of the bytes in one batch. Seven replays favored transcript size plus a fixed allowance per record |
+| Assume a new Remote Control link inherits its Desktop title | A new link can show a machine name or a local address even when Desktop and the transcript both have the right title |
+| Compile the menu bar app on every version bump | A version-only update can refresh the bundled CLI and version without rebuilding identical Swift code |
 | Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, AppKit crashed during attributed text sizing in the menu icon drawing callback mid-move. The icon now draws precomputed digit and percent outlines |
 | Derive a stopped move from every remaining local refusal | An exhausted pre-quit failure can succeed on continuation while an unrelated informational refusal remains. New stopped receipts track the exhausted local failure keys and prune resolved keys, while older receipts keep their original behavior |
 | Change ownership on the server | No API reassigns a session |
@@ -296,6 +311,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | 4.1.6 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-29 |
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
+
+4.4.0 was tested with synthetic moves, mocked Remote Control responses and local Swift builds. The phone display and a live self-update remain unverified.
 
 4.3.1 was tested with synthetic sessions, simulated app launches and timing data from seven earlier moves.
 
