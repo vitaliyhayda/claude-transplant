@@ -98,6 +98,9 @@ To    ↑↓ move · enter confirm
 
 CLI account selectors match whitespace-separated terms. Use the account UUID followed by the organization UUID for an
 exact destination. A display label's middle dot is not part of the searchable account identity.
+`--from` ignores empty folders left by an account switch. A stray folder with sessions can still be a source.
+
+If the CLI says `Move stopped`, run `claude-transplant keep-local` to keep the completed moves and leave the remaining sessions in place, or `claude-transplant undo` to reverse the move.
 
 ## What each command touches
 
@@ -105,7 +108,8 @@ Every command may write the tool's own folder, `~/Library/Application Support/cl
 
 | Command | Beyond the tool's own folder |
 |---|---|
-| `accounts`, `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
+| `accounts` | may read the Desktop login from Keychain and check account and organization names with claude.ai |
+| `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
 | `restart` without a token | nothing beyond the recovery above |
 | move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts |
 | `--restart-approved <token>` | quits and reopens Claude Desktop around the operation |
@@ -282,11 +286,14 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 
 | claude-transplant | macOS | Claude Desktop | Claude Code | Tested |
 |---|---|---|---|---|
+| 4.3.0 | 27.2.1 | 19.56994.0 | 2.1.354 | 2026-12-22 |
 | 4.2.2 | 27.0.1 | 5.11492.5 | 2.1.325 | 2026-11-14 |
 | 4.2.0 | 27.0.1 | 4.4212.0 | 2.1.309 | 2026-10-30 |
 | 4.1.6 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-29 |
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
+
+The 4.3.0 preview moved 641 sessions and 13 linked tasks through the bundled CLI. Desktop reopened on 19.56994.1 with Claude Code 2.1.355. The menu bar percentages were tested with offscreen renders.
 
 4.1.5 and 4.1.6 were validated with synthetic fixtures and read-only code inspection, without a new live move. 4.2.0 moved 499 sessions to another account and back through the menubar, and its final panel was checked with state tests and renders of live data.
 

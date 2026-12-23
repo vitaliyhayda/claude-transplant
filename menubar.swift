@@ -821,7 +821,7 @@ final class Model: ObservableObject {
                 note = prefix + (notMoved > 0 ? quantity(notMoved, "session remains.", "sessions remain.") + " " : "") + (event.reason ?? "The last move was interrupted. Check Details before continuing.")
             } else if !(event.pendingUndo ?? []).isEmpty {
                 note = (event.undoPartial == true ? "Undo is partly done." : "Undo is waiting.") + " Sign Claude into \(event.pendingUndo!.joined(separator: " or ")), then press Finish undo."
-            } else if event.keptLocal != nil || event.heldCancelled != nil {
+            } else if event.partial != true && (event.keptLocal != nil || event.heldCancelled != nil) {
                 note = prefix + "Stopped here. Remaining \(operationArgs.contains("--leave-check") ? "source checks" : "work") cancelled."
             } else if let held = event.heldCount, held > 0 {
                 note = prefix + (event.heldAutomatic == true ? "\(held) open \(held == 1 ? "chat moves after it goes" : "chats move after they go") idle, or now with a restart." : "\(held) more \(held == 1 ? "needs" : "need") Claude to restart.")

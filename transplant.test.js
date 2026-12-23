@@ -3001,6 +3001,11 @@ test('a folder Desktop leaves for the old account during a sign-in switch is hid
   assert.equal(listed.some(candidate => candidate.account === h.acct.P && candidate.org === h.org.Z), false)
   assert.equal(listed.find(candidate => candidate.account === h.acct.Q && candidate.org === h.org.T).stray, true)
   assert.doesNotMatch((await cli(h.root, ['accounts'])).stdout, /\(stray\)\s+0 \| -/)
+  await h.write(sid, [entry('user', 1, null, sid)])
+  const dry = source => cli(h.root, ['--from', source, '--to', h.acct.Z, '--dry-run', '--json'])
+  assert.equal((await dry(h.acct.P)).code, 0)
+  assert.equal(lines((await dry(`${h.acct.Q} ${h.org.T}`)).stdout).at(-1).planned, 1)
+  assert.match((await dry(`${h.acct.P} ${h.org.Z}`)).stdout, /matches no account/)
   const refused = await cli(h.root, ['--from', h.acct.Z, '--to', `${h.acct.Q} ${h.org.T}`, '--json'])
   assert.notEqual(refused.code, 0)
   assert.match(JSON.parse(refused.stdout).reason, /Team T \(stray\) is a folder Claude Desktop left behind during a sign-in switch/)
@@ -7556,6 +7561,17 @@ test('restart retry and cleanup preserve pending cloud checks until verification
   }
 })
 
+test('a stale stop with no local failures allows a new move', async () => {
+  const { h, from, to } = await unwindFixture()
+  const moved = await executeMove([from], to, h.paths, { processes: [] })
+  await writeFile(moved.file, JSON.stringify({ ...moved.receipt, localStopped: true }))
+  assert.equal((await sweep(h.paths, { processes: [] })).complete, true)
+  assert.equal((await finishWorkflow(h.paths, { processes: [] })).nothing, true)
+  assert.equal((await keepLocal(h.paths)).nothing, true)
+  const next = await cli(h.root, ['--from', h.acct.T, '--to', h.acct.P, '--dry-run', '--json'])
+  assert.equal(lines(next.stdout).at(-1).planned, 2)
+})
+
 test('terminal local failures stay stable across account refresh with cloud and held work', async () => {
   for (const mode of ['partial', 'held', 'cloud', 'both']) {
     const h = await home(), failed = [id(710), id(711)], held = id(712)
@@ -7595,6 +7611,21 @@ test('terminal local failures stay stable across account refresh with cloud and 
       const rows = await refresh()
       const partial = rows.filter(row => row.pending === 'partial')
       assert.deepEqual(partial.map(row => [row.account, row.pendingCount, row.pendingAction]).sort(), mode === 'partial' ? [[h.acct.P, 1, 'blocked'], [h.acct.Q, 1, 'blocked']].sort() : [])
+    }
+    if (mode === 'partial') {
+      for (const args of [['--from', h.acct.P, '--to', h.acct.T, '--dry-run'], ['finish']]) {
+        const stopped = await cli(h.root, args)
+        assert.equal(stopped.code, 1)
+        assert.match(stopped.stdout, /Move stopped[\s\S]*keep-local.*undo/)
+        assert.doesNotMatch(stopped.stdout, /cloud checks|undefined/i)
+      }
+    }
+    if (mode === 'cloud') {
+      const check = (await refresh()).find(row => row.pendingCancel)
+      const kept = await cli(h.root, ['keep-local', '--leave-check', check.pendingCancel, '--json'])
+      const reply = lines(kept.stdout).at(-1)
+      assert.deepEqual([reply.complete, reply.partial, reply.keptLocal], [false, true, 1])
+      await writeFile(moved.file, JSON.stringify(receipt))
     }
     const native = fs.link, published = []
     fs.link = async (...args) => { published.push(args[1]); return native(...args) }
