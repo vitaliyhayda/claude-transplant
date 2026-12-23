@@ -359,6 +359,35 @@ test('a failed progress callback cannot prevent the mandatory reopen', async () 
   assert.equal(result.ok, true)
 })
 
+test('one transient worker inspection failure retries the full snapshot and persistent failure stops', async () => {
+  const h = await home()
+  for (const failures of [1, 2]) {
+    const result = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.T, '--json'], `
+      const run = childProcess.spawnSync
+      let attempts = 0
+      childProcess.spawnSync = (file, args, ...rest) => file !== '/bin/ps' ? run(file, args, ...rest)
+        : args[1].endsWith('command=') && ++attempts <= ${failures} ? { error: { code: 'ETIMEDOUT' }, status: null } : { status: 0, stdout: '' }
+    `)
+    if (failures === 1) assert.equal(result.code, 0, result.stderr)
+    else {
+      assert.notEqual(result.code, 0)
+      assert.match(result.stdout + result.stderr, /cannot inspect running workers/)
+    }
+  }
+})
+
+test('preflight never launches an already closed Desktop or assumes a failed inspection means idle', async () => {
+  const h = await home(), plan = await restartPlan(null, h.paths, desktopFixture())
+  for (const inspect of [() => [], () => { throw new Error('cannot inspect running workers') }]) {
+    const calls = []
+    const result = await withDesktopRestart(plan, h.paths, async () => calls.push('move'), () => {},
+      { inspect, command: async file => { calls.push(file); return { status: 1 } } })
+    assert.equal(result.ok, false)
+    assert.equal(result.restart.outcome, 'check-failed')
+    assert.deepEqual(calls, [])
+  }
+})
+
 test('new workers invalidate the reviewed restart scope before any quit', async () => {
   const h = await home()
   const rows = desktopFixture()
@@ -5640,6 +5669,23 @@ test('a Remote Control mirror stays active when no local target shares its title
   assert.equal(archived, false)
 })
 
+test('large transcript reads advance placement without claiming the record is complete', async () => {
+  const h = await home()
+  const big = entry('user', 1, null, SOURCE, { message: { role: 'user', content: 'x'.repeat(9 * 1024 * 1024) } })
+  await h.write(SOURCE, [big])
+  await h.record('P', SOURCE, rehomeRecord())
+  const all = await accounts(h.paths, [])
+  const progress = []
+  const moved = await executeMove([all.find(a => a.account === h.acct.P)], all.find(a => a.account === h.acct.T), h.paths, {
+    processes: [], report: (stage, text, extra) => { if (stage === 'move' && extra?.live) progress.push(extra) }
+  })
+  assert.equal(moved.ok, true)
+  assert.equal(progress[0].workFraction, 0)
+  assert.ok(progress.some(row => row.completed === 0 && row.workFraction > 0 && row.workFraction < 1))
+  assert.equal(progress.at(-1).workFraction, 1)
+  assert.equal(progress.at(-1).completed, 1)
+})
+
 test('a local move lands before its matching Remote Control mirror archives', async () => {
   const h = await home()
   const entries = [entry('user', 1, null, SOURCE), entry('assistant', 2, 1, SOURCE)]
@@ -8975,7 +9021,7 @@ test('progress begins before analysis and every counted phase reaches its total'
   const inv = await inventory([from], to, h.paths, report)
   await move(inv, to, h.paths, report)
   assert.deepEqual(progress[0], { stage: 'scan', text: '0/1', completed: 0, total: 1 })
-  for (const stage of ['scan', 'move', 'verify', 'retire']) {
+  for (const stage of ['scan', 'move', 'verify', 'retire', 'finalize']) {
     const rows = progress.filter((row) => row.stage === stage && Number.isInteger(row.completed) && Number.isInteger(row.total))
     assert.ok(rows.length >= 2, `${stage} did not report a counted phase`)
     assert.equal(rows[0].completed, 0)
@@ -10312,6 +10358,9 @@ async function swiftFixtureSource() {
   source = source.slice(0, start) + `    private func run(_ args: [String], line: @escaping (String) -> Void, done: @escaping (Int32, String) -> Void) {
         requests.append((args, line, done))
     }
+    var claudeIsRunning = true
+    var openRequests: [@MainActor (Bool) -> Void] = []
+    private func launchClaude(_ done: @escaping @MainActor (Bool) -> Void) { openRequests.append(done) }
     private func launch(_ process: Process, timeout: Bool = false, line: @escaping (String) -> Void = { _ in }, done: @escaping (Int32, String) -> Void) {
         launches.append((process, done))
     }
@@ -10559,6 +10608,60 @@ struct StateChecks {
             }
         }
         precondition(replay.moveProgress.restarting)
+        var large = MoveProgress(now: 0)
+        large.update("scan", completed: 651, total: 651, now: 165)
+        large.update("cloud scan", completed: 5, total: 5, now: 170)
+        let planned = large.percent
+        large.update("scan", completed: 651, total: 651, preparatory: true, now: 438)
+        let ready = large.percent
+        large.update("move", completed: 25, total: 590, preparatory: true, workFraction: 0.43, now: 627)
+        let midway = large.percent
+        large.update("move", completed: 590, total: 590, preparatory: true, workFraction: 1, now: 915)
+        let placed = large.percent
+        precondition(planned < ready && midway >= ready + 8 && placed > midway && placed < 95)
+        large.update("verify", completed: 590, total: 590, preparatory: true, now: 951)
+        large.update("finalize", completed: nil, total: nil, preparatory: true, now: 952)
+        large.refresh(1040)
+        precondition(large.percent > placed && large.percent < 99 && !large.restarting)
+        large.update("desktop", completed: nil, total: nil, now: 1062)
+        precondition(large.restarting && large.phase == "close" && large.percent < 99)
+        let launch = Model(demo: Demo.accounts)
+        launch.claudeIsRunning = false
+        for args in [["--from", "A", "--to", "B"], ["finish"]] {
+            launch.begin()
+            launch.checkOperation(args)
+            launch.handle(#"{"live":true,"stage":"move","text":"1/1","completed":1,"total":1}"#)
+            launch.handle(#"{"done":true,"ok":true,"complete":true,"moved":1}"#)
+            launch.checkFinish(0)
+            precondition(launch.badge == "100%" && launch.displaySummary == "All moved. Starting Claude now.")
+            precondition(launch.openRequests.count == 1 && !launch.canMutate)
+            launch.openRequests.removeFirst()(false)
+            precondition(launch.claudeLaunch == .failed && launch.canMutate)
+            launch.openClaude()
+            launch.openRequests.removeFirst()(true)
+            precondition(launch.visibleCompletion?.detail.contains("Claude opened") == true)
+        }
+        for result in [#"{"done":true,"ok":false,"complete":true,"moved":1}"#, #"{"done":true,"ok":true,"complete":false,"moved":1,"heldCount":2}"#, #"{"done":true,"ok":true,"complete":true,"moved":1,"restarted":true}"#] {
+            launch.begin()
+            launch.handle(#"{"live":true,"stage":"move","text":"1/1","completed":1,"total":1}"#)
+            launch.handle(result)
+            launch.checkFinish(0)
+            precondition(launch.openRequests.isEmpty)
+        }
+        launch.begin()
+        launch.handle(#"{"live":true,"stage":"move","text":"1/1","completed":1,"total":1}"#)
+        launch.handle(#"{"done":true,"ok":true,"complete":false,"moved":1,"pendingCloud":1}"#)
+        launch.checkFinish(0)
+        precondition(launch.displaySummary == "Local sessions moved. Starting Claude now.")
+        launch.openRequests.removeFirst()(true)
+        launch.claudeIsRunning = true
+        launch.begin()
+        launch.handle(#"{"live":true,"stage":"move","text":"1/1","completed":1,"total":1}"#)
+        launch.handle(#"{"done":true,"ok":true,"complete":true,"moved":1}"#)
+        launch.checkFinish(0)
+        precondition(launch.openRequests.isEmpty && launch.claudeLaunch == nil)
+        requests = []
+        badgeResets = []
         let menuSize = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)!.size
         var textHeight: Int?
         var badges = Set<Data>()

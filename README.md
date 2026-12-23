@@ -59,7 +59,8 @@ From this repo instead of npm: `npx github:vitaliyhayda/claude-transplant` (appe
 - The last move's result stays until the next move or Reset, even after a restart.
 - Open chats offer Restart Claude and move, and Finish the move continues pending work. Small links offer Undo last move, Keep moved sessions while work remains, Show restart warnings when they are off, and Update to X when npm has a newer version. When the remaining work can't move, Keep and Undo are buttons.
 - Held sessions move once their workers stop. Cloud cleanup retries under the signed-in login, and cleanup for another login waits for that sign-in unless Leave old copies and move skips it. While Claude starts, the panel says Waiting for Claude instead of asking you to sign in.
-- Starts at login, shows percent and sessions left while moving, and notifies when done.
+- Starts at login and shows estimated progress. Large transcripts advance the percentage as they are read. The session count changes only after a record is processed.
+- After a successful Move or Finish that places sessions, the panel opens Claude in the background if it is closed. If opening fails, click Open Claude. That button never repeats the transfer. Pending cloud checks are shown separately.
 - Bundles its own CLI, so rerun `menubar` after upgrading.
 - The app binary's `--demo <dir>` renders the frames of the animation above.
 
@@ -248,6 +249,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 
 | Tried | Result |
 |---|---|
+| Treat all work before a restart as one scan | The indicator stayed at 34% through 590 placements. Rechecking, moving, verifying and retiring records now advance separately |
+| Give each transcript the same weight | The first 25 records accounted for 51% of the bytes in one batch. Seven replays favored transcript size plus a fixed allowance per record |
 | Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, AppKit crashed during attributed text sizing in the menu icon drawing callback mid-move. The icon now draws precomputed digit and percent outlines |
 | Derive a stopped move from every remaining local refusal | An exhausted pre-quit failure can succeed on continuation while an unrelated informational refusal remains. New stopped receipts track the exhausted local failure keys and prune resolved keys, while older receipts keep their original behavior |
 | Change ownership on the server | No API reassigns a session |
@@ -293,6 +296,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | 4.1.6 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-29 |
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
+
+4.3.1 was tested with synthetic sessions, simulated app launches and timing data from seven earlier moves.
 
 The 4.3.0 preview moved 641 sessions and 13 linked tasks through the bundled CLI. Desktop reopened on 19.56994.1 with Claude Code 2.1.355. The menu bar percentages were tested with offscreen renders.
 
