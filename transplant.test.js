@@ -2951,6 +2951,15 @@ test('a Desktop login lookup for another account or a failed one stores nothing 
 test('a Desktop login asks claude.ai for its organizations again only for a folder created after the last answer', async (t) => {
   const h = await home()
   const io = { cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' }
+  const now = 1_800_000_000_000, observed = new Map([[h.dir('Q'), now - 1]]), originalStat = fs.stat
+  t.mock.method(Date, 'now', () => now)
+  const folderStat = t.mock.method(fs, 'stat', async (file, ...args) => {
+    const result = await originalStat(file, ...args)
+    if (observed.has(file)) result.birthtimeMs = observed.get(file)
+    return result
+  })
+  syncBuiltinESMExports()
+  t.after(() => { folderStat.mock.restore(); syncBuiltinESMExports() })
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => {
     calls++
@@ -2965,14 +2974,17 @@ test('a Desktop login asks claude.ai for its organizations again only for a fold
   assert.equal(await learnDesktopLogin(h.paths, io), null)
   assert.equal(calls, 1)
 
-  await new Promise(resolve => setTimeout(resolve, 5))
-  await mkdir(path.join(h.paths.records, h.acct.Q, h.org.Z), { recursive: true })
-  await rewrite(2)
-  assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
-  await rewrite(3)
-  assert.equal(await learnDesktopLogin(h.paths, io), null)
-  assert.equal(calls, 2)
-  assert.deepEqual(JSON.parse(await readFile(path.join(h.paths.state, 'logins.json'), 'utf8')).members[h.acct.Q].orgs, [h.org.Q])
+  for (const [index, org] of [h.org.Z, h.org.T].entries()) {
+    const folder = path.join(h.paths.records, h.acct.Q, org), createdAt = now + (index + 1) / 4
+    observed.set(folder, createdAt)
+    await mkdir(folder, { recursive: true })
+    await rewrite(2 + index * 2)
+    assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
+    await rewrite(3 + index * 2)
+    assert.equal(await learnDesktopLogin(h.paths, io), null)
+    assert.equal(calls, 2 + index)
+    assert.deepEqual(JSON.parse(await readFile(path.join(h.paths.state, 'logins.json'), 'utf8')).members[h.acct.Q], { orgs: [h.org.Q], at: createdAt })
+  }
   const row = (await accounts(h.paths)).find(candidate => candidate.account === h.acct.Q && candidate.org === h.org.Z)
   assert.equal(row.stray, true)
   assert.equal(row.label, 'q@example.com · Personal (stray)')
@@ -7307,7 +7319,8 @@ test('publication recovery retries once and cleans failed ordinary or task units
     const unmoved = transient ? [] : family ? [SOURCE, h.run, h.second, other] : [SOURCE, other]
     assert.deepEqual(result.receipt.sessions.map(row => row.id).sort(), ids.filter(sid => !unmoved.includes(sid)).sort())
     assert.deepEqual(result.summary.notMoved.map(row => row.id).sort(), unmoved.sort())
-    if (transient) { assert.deepEqual(result.receipt.failed, []); assert.ok(!result.receipt.localStopped) }
+    if (transient) { assert.deepEqual(result.receipt.failed, []); assert.ok(!result.receipt.localStopped); assert.equal(result.receipt.localStoppedKeys, undefined) }
+    else assert.deepEqual(result.receipt.localStoppedKeys.toSorted(), result.summary.notMoved.map(row => `${row.account}/${row.org}/${row.sessionId}`).toSorted())
     const counts = reports.filter(row => row.stage === 'sessions')
     const total = ids.length - (resume && family ? 1 : 0)
     assert.equal(planned.plan.remainingCount, total)
@@ -7487,6 +7500,99 @@ test('preflight refusals stay informational on cold, restarted and successfully 
   }
 })
 
+test('pre-quit exhausted failures clear on continuation without hiding unrelated refusals', async () => {
+  for (const resolves of [true, false]) {
+    const h = await home(), held = id(710), refused = id(711), mock = taskHarness(desktopFixture(held))
+    for (const [index, sid] of [SOURCE, held, refused].entries()) {
+      const row = entry('user', 810 + index, null, sid)
+      await h.write(sid, sid === refused ? [row, { ...row, message: { role: 'user', content: 'Conflicting history' } }] : [row])
+      await h.record('P', sid, rehomeRecord())
+    }
+    await h.record('Q', refused, rehomeRecord())
+    const all = await accounts(h.paths, []), from = all.find(row => row.account === h.acct.P), to = all.find(row => row.account === h.acct.T)
+    const planned = await executeMove([from], to, h.paths, { io: mock.io }), native = fs.link
+    const key = `${h.acct.P}/${h.org.P}/local_${SOURCE}`
+    let attempts = 0
+    fs.link = async (...args) => {
+      if (args[1] === path.join(h.dir('T'), `local_${SOURCE}.json`)) {
+        attempts++
+        if (mock.rows.length || !resolves) throw new Error('Synthetic publication failure')
+      }
+      return native(...args)
+    }
+    mock.beforeQuit = async () => {
+      const name = (await readdir(h.paths.state)).find(name => /^\d.*\.json$/.test(name))
+      const receipt = await readReceipt(path.join(h.paths.state, name))
+      assert.equal(receipt.localStopped, true)
+      assert.deepEqual(receipt.localStoppedKeys, [key])
+      assert.deepEqual(receiptSummary(receipt).notMoved.map(row => row.id).sort(), [SOURCE, refused].sort())
+    }
+    syncBuiltinESMExports()
+    let result
+    try { result = await executeMove([from], to, h.paths, { io: mock.io, approve: planned.plan.token }) }
+    finally { fs.link = native; syncBuiltinESMExports() }
+    assert.equal(attempts, resolves ? 3 : 4)
+    assert.equal(result.complete, resolves)
+    assert.equal(Boolean(result.receipt.localStopped), !resolves)
+    assert.deepEqual(result.receipt.localStoppedKeys, resolves ? undefined : [key])
+    assert.deepEqual(result.summary.notMoved.map(row => row.id).sort(), (resolves ? [refused] : [SOURCE, refused]).sort())
+    assert.ok(result.receipt.failed.some(row => row.sources?.some(source => source.id === refused)))
+    assert.deepEqual((await readReceipt(result.file)).failed, result.receipt.failed)
+    const listed = await cli(h.root, ['accounts', '--json'], processSetup({ list: '', commands: '' }))
+    const pending = lines(listed.stdout)[0].filter(row => row.pending)
+    assert.equal(pending.length, resolves ? 0 : 1)
+    if (!resolves) assert.equal(pending[0].pendingCount, 2)
+    const finished = await finishWorkflow(h.paths, { processes: [] })
+    assert.equal(finished.nothing === true, resolves)
+    assert.equal(finished.summary.notMoved.length, resolves ? 1 : 2)
+    assert.deepEqual(mock.calls, ['/usr/bin/osascript', '/usr/bin/open'])
+  }
+})
+
+test('CLI reports counted stopped work on an initial move and newly stopped Finish', async () => {
+  for (const finish of [false, true]) for (const json of [false, true]) {
+    const h = await home(), healthy = id(710)
+    for (const [index, sid] of [SOURCE, healthy].entries()) {
+      await h.write(sid, [entry('user', 810 + index, null, sid)])
+      await h.record('P', sid, rehomeRecord())
+    }
+    if (finish) {
+      const all = await accounts(h.paths, [])
+      const first = await executeMove([all.find(row => row.account === h.acct.P)], all.find(row => row.account === h.acct.T), h.paths, { processes: desktopFixture(), moveOnly: true })
+      assert.equal(first.receipt.held.length, 1)
+      assert.equal(first.receipt.localStopped, undefined)
+    }
+    const setup = `${processSetup({ list: '', commands: '' })}
+      import fixtureFs from 'node:fs/promises'
+      const link = fixtureFs.link
+      fixtureFs.link = async (...args) => {
+        if (args[1] === ${JSON.stringify(path.join(h.dir('T'), `local_${SOURCE}.json`))}) throw new Error('Synthetic publication failure')
+        return link(...args)
+      }
+    `
+    const output = await cli(h.root, [...finish ? ['finish'] : ['--from', h.acct.P, '--to', h.acct.T], ...json ? ['--json'] : []], setup)
+    assert.equal(output.code, 1, output.stderr)
+    const expected = /Move stopped\. 1 unmoved session remains in the sources\. Run claude-transplant keep-local.*claude-transplant undo/
+    if (json) {
+      const event = lines(output.stdout).at(-1)
+      assert.deepEqual([event.partial, event.complete, event.summary.moved, event.summary.notMoved.length], [true, false, 1, 1])
+      assert.equal(event.summary.notMoved[0].id, SOURCE)
+      assert.match(event.reason, expected)
+    } else {
+      assert.match(output.stdout, expected)
+      assert.doesNotMatch(output.stdout, /pending\s+(?:0|undefined) cloud checks/)
+    }
+    const kept = await cli(h.root, ['keep-local'], processSetup({ list: '', commands: '' }))
+    assert.equal(kept.code, 0, kept.stderr)
+    assert.match(kept.stdout, /1 unmoved session remains in the sources/)
+    assert.doesNotMatch(kept.stdout, /0 held sessions|nothing pending|all.*moved/)
+    const help = await cli(h.root, ['--help'])
+    assert.match(help.stdout, /keep-local keeps completed moves and leaves unmoved sessions/)
+    assert.match(help.stdout, /cookie\s+database and Safe Storage in Keychain/)
+    assert.match(help.stdout, /identity and memberships from claude\.ai/)
+  }
+})
+
 test('one real stall retries the unfinished family and completes without another shutdown', async () => {
   const h = await taskFamilyFixture(), { from, to } = await h.selection(), mock = taskHarness(), reports = []
   const planned = await executeMove([from], to, h.paths, { io: mock.io })
@@ -7613,11 +7719,19 @@ test('terminal local failures stay stable across account refresh with cloud and 
       assert.deepEqual(partial.map(row => [row.account, row.pendingCount, row.pendingAction]).sort(), mode === 'partial' ? [[h.acct.P, 1, 'blocked'], [h.acct.Q, 1, 'blocked']].sort() : [])
     }
     if (mode === 'partial') {
-      for (const args of [['--from', h.acct.P, '--to', h.acct.T, '--dry-run'], ['finish']]) {
-        const stopped = await cli(h.root, args)
+      for (const args of [['--from', h.acct.P, '--to', h.acct.T], ['--from', h.acct.P, '--to', h.acct.T, '--dry-run'], ['finish']]) for (const json of [false, true]) {
+        const stopped = await cli(h.root, [...args, ...json ? ['--json'] : []], processSetup({ list: '', commands: '' }))
         assert.equal(stopped.code, 1)
-        assert.match(stopped.stdout, /Move stopped[\s\S]*keep-local.*undo/)
-        assert.doesNotMatch(stopped.stdout, /cloud checks|undefined/i)
+        if (json) {
+          const reply = lines(stopped.stdout).at(-1)
+          assert.deepEqual([reply.partial, reply.complete, reply.summary.moved, reply.summary.notMoved.length], [true, false, 1, 2])
+          assert.equal(reply.receipt, moved.file)
+          assert.deepEqual(reply.summary.notMoved.map(row => row.id).sort(), failed)
+          assert.match(reply.reason, /Move stopped\. 2 unmoved sessions remain in the sources.*keep-local.*undo/)
+        } else {
+          assert.match(stopped.stdout, /Move stopped\. 2 unmoved sessions remain in the sources[\s\S]*keep-local.*undo/)
+          assert.doesNotMatch(stopped.stdout, /cloud checks|undefined/i)
+        }
       }
     }
     if (mode === 'cloud') {
@@ -7627,6 +7741,24 @@ test('terminal local failures stay stable across account refresh with cloud and 
       assert.deepEqual([reply.complete, reply.partial, reply.keptLocal], [false, true, 1])
       await writeFile(moved.file, JSON.stringify(receipt))
     }
+    if (hasHeld) {
+      const at = 'Fri Sep 4 18:00:00 2026'
+      const setup = processSetup({ list: `500 1 ${at} /Applications/Claude.app/Contents/MacOS/Claude\n501 500 ${at} /tmp/claude`,
+        commands: `500 1 ${at} Claude\n501 500 ${at} claude --resume ${held}` })
+      const pending = await cli(h.root, ['finish', '--move-only'], setup)
+      assert.match(pending.stdout, /1 held session.*claude-transplant finish/)
+      assert.doesNotMatch(pending.stdout, /Move stopped|pending\s+(?:0|undefined) cloud checks/)
+      assert.equal(/pending\s+[1-9]\d* cloud checks?/.test(pending.stdout), hasCloud, pending.stdout)
+      await writeFile(moved.file, JSON.stringify(receipt))
+    }
+    const overlap = { ...receipt, failed: [...receipt.failed, receipt.failed[0]], held: hasHeld ? [...receipt.held,
+      { ...receipt.held[0], id: failed[0], recordId: `local_${failed[0]}`, sources: receipt.failed[0].sources }] : receipt.held }
+    await writeFile(moved.file, JSON.stringify(overlap))
+    const kept = await cli(h.root, ['keep-local'], processSetup({ list: '', commands: '' }))
+    assert.equal(kept.code, 0, kept.stderr)
+    assert.match(kept.stdout, new RegExp(`${hasHeld ? 3 : 2} unmoved sessions remain in the sources`))
+    assert.doesNotMatch(kept.stdout, /0 held sessions|nothing pending|all.*moved/)
+    await writeFile(moved.file, JSON.stringify(receipt))
     const native = fs.link, published = []
     fs.link = async (...args) => { published.push(args[1]); return native(...args) }
     syncBuiltinESMExports()
@@ -7646,6 +7778,7 @@ test('terminal local failures stay stable across account refresh with cloud and 
     assert.deepEqual(published, hasHeld ? [path.join(h.dir('T'), `local_${held}.json`)] : [])
     const after = await readReceipt(moved.file)
     assert.deepEqual(after.failed, receipt.failed)
+    assert.equal(after.localStoppedKeys, undefined)
     assert.equal(after.sessions.length, hasHeld ? 2 : 1)
     assert.equal((await keepLocal(h.paths)).complete, true)
     assert.ok((await undo(h.paths, { processes: [] })).dest)

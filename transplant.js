@@ -53,7 +53,7 @@ const HELP = `claude-transplant   move Claude Code history between accounts
   claude-transplant undo        restore source entries and task registrations, with restart approval if needed
   claude-transplant finish      recover interrupted transfers, finish held records or active-source cloud work
   claude-transplant keep-local  cancel held work and cloud checks, keep completed moves
-  claude-transplant accounts    list accounts
+  claude-transplant accounts    list accounts, may read identity and memberships from claude.ai
   claude-transplant restart     plan an explicit Desktop restart
   claude-transplant sweep       verify placed metadata and retry the active pending source
   claude-transplant menubar     install the menubar app, --snapshot <png>, --remove uninstalls
@@ -64,6 +64,13 @@ const HELP = `claude-transplant   move Claude Code history between accounts
   --restart-approved <token>    execute the exact restart plan previously displayed
   --json                        machine-readable output
   --version
+
+  Local CLI moves need no network or Keychain unless recovering pending cloud work.
+  accounts may use Desktop's cookie database and Safe Storage in Keychain to read
+  identity and memberships from claude.ai.
+  --cloud checks source Remote Control copies and archives only verified copies.
+  If a move stops, keep-local keeps completed moves and leaves unmoved sessions in their
+  sources. undo reverses the move. finish continues held work and source cloud checks.
 `
 
 const sha = (data) => createHash('sha256').update(data).digest('hex')
@@ -219,7 +226,8 @@ const keptCopy = receipt => {
 const receiptOkay = (receipt) => receipt.verification?.ok !== false && (receipt.failed ?? []).every(keptCopy(receipt))
 const finishOkay = (receipt) => receipt.verification?.ok !== false && !receipt.verification?.problems?.length &&
   !(receipt.failed ?? []).some(row => actionableCloudFailure(receipt, row)) && !(receipt.cloudError && openCloudChecks(receipt).length)
-const stoppedWithWork = receipt => Boolean(receipt?.localStopped && !receipt.localCancelledAt && receipt.failed?.some(row => !row.cloudAccount && row.sources?.length))
+const stoppedWithWork = receipt => Boolean(receipt?.localStopped && !receipt.localCancelledAt && receipt.failed?.some(row => !row.cloudAccount &&
+  row.sources?.some(source => !Array.isArray(receipt.localStoppedKeys) || receipt.localStoppedKeys.includes(localFailureKey(source)))))
 const localComplete = receipt => !receipt.held?.length && !stoppedWithWork(receipt)
 const problemText = (problem) => `${problem.title ?? problem.id} | ${problem.check} verification failed`
 const cancelCloudChecks = (receipt, checks = openCloudChecks(receipt)) => {
@@ -993,10 +1001,14 @@ export async function learnDesktopLogin(paths, io = {}) {
   const folders = await dirs(path.join(paths.records, account))
   const unnamed = folders.filter(org => !known.orgs.has(org))
   const learnedAt = store.members[account]?.at ?? 0, unconfirmed = []
+  let observedAt = learnedAt
   for (const org of folders) {
     if (known.confirmed.has(`${account}/${org}`) || store.members[account]?.orgs.includes(org)) continue
     const folder = await stat(path.join(paths.records, account, org)).catch(() => null)
-    if (folder && (folder.birthtimeMs || folder.mtimeMs) > learnedAt) unconfirmed.push(org)
+    if (folder && (folder.birthtimeMs || folder.mtimeMs) > learnedAt) {
+      unconfirmed.push(org)
+      observedAt = Math.max(observedAt, folder.birthtimeMs || folder.mtimeMs)
+    }
   }
   if (known.emails.has(account) && !unnamed.length && !unconfirmed.length) return null
   let email = null, membership = false
@@ -1013,7 +1025,7 @@ export async function learnDesktopLogin(paths, io = {}) {
         if (typeof org.name !== 'string' || !org.name) continue
         store.orgs[org.uuid.toLowerCase()] = /team|enterprise/.test(org.raven_type ?? '') || org.capabilities?.includes?.('raven') ? org.name : 'Personal'
       }
-      if (orgs.length) { store.members[account] = { orgs, at: Date.now() }; membership = true }
+      if (orgs.length) { store.members[account] = { orgs, at: Math.max(Date.now(), observedAt) }; membership = true }
     }
   } catch {}
   if ((email || known.emails.has(account)) && unnamed.every(org => store.orgs[org]) && (!unconfirmed.length || membership)) delete store.tried[account]
@@ -4356,7 +4368,11 @@ async function transfer(inv, to, paths, report, context = {}) {
         sources: next.sources.filter(row => family ? row.taskFamily === family : members.includes(row)), blocked: [], unreadable: [], rejected: [], cloud: emptyCloud, cloudRequested: false }, family, true)
       if (result?.deferred || result?.recoveryRequired) return result
     }
-    if (receiptSummary(result.receipt).notMoved.some(row => retrying.has(row.file))) result.receipt.localStopped = true
+    const exhausted = receiptSummary(result.receipt).notMoved.filter(row => retrying.has(row.file)).map(localFailureKey)
+    if (exhausted.length) {
+      if (!result.receipt.localStopped || Array.isArray(result.receipt.localStoppedKeys)) result.receipt.localStoppedKeys = [...new Set([...(result.receipt.localStoppedKeys ?? []), ...exhausted])]
+      result.receipt.localStopped = true
+    }
     await saveJson(result.file, result.receipt)
   }
   const receipt = result?.receipt
@@ -4581,7 +4597,11 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   delete receipt.appendCheckpoint
   delete receipt.cloudAttempts
   receipt.failed = receipt.failed.flatMap(unheldFailures)
-  if (receipt.localStopped && !stoppedWithWork(receipt)) delete receipt.localStopped
+  if (Array.isArray(receipt.localStoppedKeys)) {
+    const remaining = new Set(receiptSummary(receipt).notMoved.map(localFailureKey))
+    receipt.localStoppedKeys = receipt.localStoppedKeys.filter(key => remaining.has(key))
+  }
+  if (receipt.localStopped && !stoppedWithWork(receipt)) { delete receipt.localStopped; delete receipt.localStoppedKeys }
   await save()
   context.sessionProgress?.(receipt)
   if (inv.move.length || context.wholeOperation) {
@@ -4737,6 +4757,7 @@ export function keepLocal(paths, options = {}) {
     const checks = options.checks?.length ? available.filter(check => options.checks.includes(cloudCancelToken(file, check))) : available
     if (options.checks?.length && checks.length !== new Set(options.checks).size) return { refused: [], code: 'PENDING_CHANGED', reason: 'The pending source checks changed. Review them again.' }
     const heldCancelled = options.checks?.length ? 0 : heldCount(receipt.held)
+    const leftInSource = heldCount([...(receipt.held ?? []), { sources: receiptSummary(receipt).notMoved }])
     if (!checks.length && !heldCancelled && !stoppedWithWork(receipt)) return { nothing: true, file, receipt }
     const unsafe = (receipt.verification?.problems ?? []).filter((problem) => checks.some((check) => cloudTagged(problem, check)))
     const refused = unsafe.map(problemText)
@@ -4775,7 +4796,7 @@ export function keepLocal(paths, options = {}) {
     receipt.failed = (receipt.failed ?? []).filter((failure) => failure.blockedByLocal?.length || !checks.some((check) => cloudTagged(failure, check)))
     if (!openCloudChecks(receipt).length) receipt.cloudError = null
     await saveJson(file, receipt)
-    return { file, receipt, summary: receiptSummary(receipt), cancelled: checks.length, heldCancelled, labels: checks.map((check) => check.label), ok: finishOkay(receipt), complete: !openCloudChecks(receipt).length && localComplete(receipt),
+    return { file, receipt, summary: receiptSummary(receipt), cancelled: checks.length, heldCancelled, leftInSource, labels: checks.map((check) => check.label), ok: finishOkay(receipt), complete: !openCloudChecks(receipt).length && localComplete(receipt),
       failed: receipt.failed.filter(row => actionableCloudFailure(receipt, row)), notMoved: receipt.failed.filter(row => !row.cloudAccount) }
   })
 }
@@ -5359,14 +5380,17 @@ async function main(argv) {
     out.write(`  restart     Claude Desktop must close before this operation\n  affected    ${[...new Set(plan.affected.map((row) => row.title))].join(', ') || 'no Code workers'}\n  approve     claude-transplant ${selection} --restart-approved ${plan.token}${args.cloud ? ' --cloud' : ''}\n`)
   }
   const partialAdvice = 'Run claude-transplant keep-local to keep moved sessions or claude-transplant undo to put them back.'
-  const showPending = ({ mode, sources }) => {
+  const partialMessage = receipt => stoppedWithWork(receipt) && !needsRecovery(receipt) && !receipt.held?.length && !openCloudChecks(receipt).length
+    ? `Move stopped. ${quantity(receiptSummary(receipt).notMoved.length, 'unmoved session remains', 'unmoved sessions remain')} in the sources. ${partialAdvice}` : null
+  const showPending = ({ mode, sources, receipt, file }) => {
     const labels = sources.map(source => source.label)
     const kind = { undo: 'Undo', local: 'Held sessions', partial: 'Move stopped', recovery: 'Recovery', cloud: 'Cloud checks' }[mode]
-    const reason = mode === 'partial' ? partialAdvice : 'Finish or undo the pending move before starting another'
+    const reason = mode === 'partial' ? partialMessage(receipt) : 'Finish or undo the pending move before starting another'
     reporter(args.json)('pending', [kind, ...labels].join(' | '))
     process.exitCode = 1
     return args.json
-      ? emit({ done: true, ok: false, complete: false, partial: mode === 'partial', pendingCloud: mode === 'cloud' ? labels.length : 0, pendingUndo: mode === 'undo' ? labels : [], pendingLabels: labels, reason })
+      ? emit({ done: true, ok: false, complete: false, partial: mode === 'partial', receipt: file, summary: mode === 'partial' ? receiptSummary(receipt) : undefined,
+        pendingCloud: mode === 'cloud' ? labels.length : 0, pendingUndo: mode === 'undo' ? labels : [], pendingLabels: labels, reason })
       : out.write(`  pending     ${reason}\n`)
   }
   const showMove = async (result) => {
@@ -5391,8 +5415,10 @@ async function main(argv) {
     const active = await signedIn(paths)
     const refresh = !receipt.held?.length && sameAccount(active, receipt.toAccount) && result.targetChanged === true
     const note = result.reason ?? (result.restarted ? 'Claude Desktop reopened after the move' : refresh ? NOTE : null)
+    const stopped = file ? partialMessage(receipt) : null
     if (args.json) {
       return emit({ done: true, ok, complete: result.complete, partial: stoppedWithWork(receipt), receipt: file, summary: receiptSummary(receipt), moved: receipt.sessions.length,
+        reason: stopped ?? undefined,
         destinationLabel: receipt.to, heldCount: heldCount(receipt.held), heldAutomatic: Boolean(receipt.held?.length) && receipt.held.every(row => row.release === 'worker'),
         sourceLabels: receipt.fromAccounts.map(source => source.label),
         code: result.code ?? (!ok ? problems.length ? 'LOCAL_VERIFICATION_FAILED' : 'MOVE_BLOCKED' : null),
@@ -5408,6 +5434,7 @@ async function main(argv) {
     const copies = receipt.failed.filter(kept).map(failure)
     if (copies.length) out.write(`  kept        ${copies.join('\n              ')}\n`)
     if (!file) return
+    if (stopped) out.write(`  pending     ${stopped}\n`)
     out.write(`\n  receipt     ${file}\n  undo        npx claude-transplant undo\n${note ? `  then        ${note}\n` : ''}`)
   }
   if (args.cmd === 'menubar') return out.on('error', () => {}).write(`${await locked(paths, () => menubar(paths, args.remove, args.snapshot))}\n`)
@@ -5443,12 +5470,13 @@ async function main(argv) {
     if (result.nothing) return out.write('nothing pending\n')
     if (result.recoveryRequired) return out.write('  refused     recovery must finish before cloud checks can be cancelled\n')
     if (result.refused) return out.write(`  refused     ${result.refused.join('\n              ')}\n`)
-    return out.write(`  kept local  ${quantity(result.cancelled, 'cloud check')} cancelled | ${quantity(result.heldCancelled ?? 0, 'held session')} left in source\n`)
+    return out.write(`  kept local  ${quantity(result.cancelled, 'cloud check')} cancelled | ${quantity(result.leftInSource, 'unmoved session remains', 'unmoved sessions remain')} in the sources\n`)
   }
   if (args.cmd === 'finish') {
     const report = reporter(args.json)
     const deferred = await deferredWorkflow(paths)
     const result = await finishWorkflow(paths, { approve: args.restartApproved, moveOnly: args.moveOnly, report })
+    const stopped = partialMessage(result.receipt)
     if (result.plan) return showPlan(result.plan)
     if (result.ok === false || result.recoveryRequired || result.restoreProblems?.length || (!result.nothing && result.failed?.length) || result.problems?.length || result.pendingUndo?.length) process.exitCode = 1
     if (args.json) {
@@ -5471,7 +5499,7 @@ async function main(argv) {
         retryable: retryableCode(result.code),
         held: result.receipt?.held ?? [],
         waiting: result.receipt ? waitingSessions(result.receipt) : [],
-        reason: result.reason,
+        reason: result.reason ?? stopped ?? undefined,
         restarted: result.restarted,
         cloudArchived: result.cloudArchived ?? 0,
         cloudRestored: result.remoteRestored ?? 0,
@@ -5497,9 +5525,14 @@ async function main(argv) {
     if (result.notMoved?.length) out.write(`  not moved   ${result.notMoved.map(row => `${row.title || row.id} | ${row.error}`).join('\n              ')}\n`)
     if (result.problems?.length) out.write(`  failed      ${result.problems.map(problemText).join('\n              ')}\n`)
     if (result.nothing) return
-    if (result.mode === 'partial') return out.write(`  pending     Move stopped. ${partialAdvice}\n`)
+    if (stopped) return out.write(`  pending     ${stopped}\n`)
+    const held = heldCount(result.receipt?.held)
+    if (held) out.write(`  pending     ${quantity(held, 'held session')}. Run claude-transplant finish to continue or claude-transplant undo to reverse the move.\n`)
     const pending = result.pendingLabels?.length ? ` | ${result.pendingLabels.join(', ')}` : ''
-    return out.write(result.complete ? '  cloud       all source checks complete\n' : `  pending     ${result.pendingCloud} cloud checks${pending}\n`)
+    const pendingCloud = result.pendingCloud ?? (result.receipt ? openCloudChecks(result.receipt).length : 0)
+    if (pendingCloud) return out.write(`  pending     ${quantity(pendingCloud, 'cloud check')}${pending}\n`)
+    if (held) return
+    return out.write(result.complete ? '  cloud       all source checks complete\n' : '  pending     Move remains incomplete. Run claude-transplant finish or claude-transplant undo.\n')
   }
   if (args.cmd === 'undo') {
     const result = await undo(paths, { approve: args.restartApproved, report: reporter(args.json) })
