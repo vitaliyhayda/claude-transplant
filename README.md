@@ -297,6 +297,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 
+4.3.1 was tested with synthetic sessions, simulated app launches and timing data from seven earlier moves.
+
 The 4.3.0 preview moved 641 sessions and 13 linked tasks through the bundled CLI. Desktop reopened on 19.56994.1 with Claude Code 2.1.355. The menu bar percentages were tested with offscreen renders.
 
 4.1.5 and 4.1.6 were validated with synthetic fixtures and read-only code inspection, without a new live move. 4.2.0 moved 499 sessions to another account and back through the menubar, and its final panel was checked with state tests and renders of live data.
