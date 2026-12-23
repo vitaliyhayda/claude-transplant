@@ -11,7 +11,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
-import { scan, TORN_RECORD_LIMIT, transcriptRecords } from './transplant.js'
+import { cacheText, scan, TORN_RECORD_LIMIT, transcriptRecords } from './transplant.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtureCommand = run => (file, ...args) => {
@@ -12720,4 +12720,31 @@ test('native string-size errors during final verification become scoped parser l
   now += 60000
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
+})
+
+test('a transcript longer than one string can hold is scanned', async () => {
+  const h = await home(), file = path.join(h.project, `${SOURCE}.jsonl`)
+  const first = JSON.stringify(entry('user', 1, null, SOURCE)) + '\n', last = JSON.stringify(entry('assistant', 2, 1, SOURCE))
+  const filler = Buffer.from(JSON.stringify({ type: 'progress', text: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
+  const handle = await fs.open(file, 'w')
+  try {
+    await handle.write(first)
+    for (let i = 0; i < 65; i++) await handle.write(filler)
+    await handle.write(last)
+  } finally { await handle.close() }
+  try {
+    const result = await scan(file)
+    assert.deepEqual(result.ids, [id(1), id(2)])
+    assert.equal(result.invalid, 0)
+  } finally { await fs.rm(file) }
+})
+
+test('the analysis cache drops entries that do not fit instead of failing', () => {
+  const row = text => ({ signature: 's', value: text })
+  const cache = { used: { histories: new Set(['large', 'small']), manifests: new Set(['m']), remote: new Set() },
+    data: { histories: { large: row('x'.repeat(1000)), small: row('y') }, manifests: { m: row('z') }, remote: {} } }
+  assert.deepEqual(Object.keys(JSON.parse(cacheText(cache)).histories), ['large', 'small'])
+  const bounded = JSON.parse(cacheText(cache, 500))
+  assert.deepEqual(bounded.histories, { small: row('y') })
+  assert.deepEqual(bounded.manifests, { m: row('z') })
 })

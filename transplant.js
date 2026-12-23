@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { constants as bufferConstants } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto'
 import { constants, createReadStream, readFileSync, readdirSync, realpathSync } from 'node:fs'
@@ -35,6 +36,7 @@ const readFile = async (...args) => { const data = await readBytes(...args); pro
 const LABEL = 'io.github.vitaliyhayda.claude-transplant'
 const SEMANTIC_VERSION = 3
 const CACHE_VERSION = 14
+const CACHE_TEXT_LIMIT = Math.floor(bufferConstants.MAX_STRING_LENGTH * 0.9)
 const ARTIFACT_BYTES = 512 * 1024 * 1024
 const ARTIFACT_LINE_BYTES = 16 * 1024 * 1024
 export const TORN_RECORD_LIMIT = Object.freeze({ pieces: 8192, bytes: 16 * 1024 * 1024 })
@@ -729,17 +731,26 @@ function cacheStore(cache, bucket, key, signature, value) {
   cache.data[bucket][key] = { signature, value }
 }
 
+export function cacheText(cache, limit = CACHE_TEXT_LIMIT) {
+  let room = limit
+  const kept = (bucket) => {
+    const rows = []
+    for (const key of cache.used[bucket]) {
+      if (!cache.data[bucket][key]) continue
+      const row = `${JSON.stringify(key)}:${JSON.stringify(cache.data[bucket][key])}`
+      if (row.length >= room) continue
+      room -= row.length + 1
+      rows.push(row)
+    }
+    return `{${rows.join(',')}}`
+  }
+  return `{"version":${CACHE_VERSION},"semanticVersion":${SEMANTIC_VERSION},"manifests":${kept('manifests')},"remote":${kept('remote')},"histories":${kept('histories')}}\n`
+}
+
 async function saveAnalysisCache(cache) {
   if (!cache.writable) return
-  const kept = (bucket) => Object.fromEntries([...cache.used[bucket]].flatMap((key) => cache.data[bucket][key] ? [[key, cache.data[bucket][key]]] : []))
   await mkdir(path.dirname(cache.file), { recursive: true })
-  await saveJson(cache.file, {
-    version: CACHE_VERSION,
-    semanticVersion: SEMANTIC_VERSION,
-    histories: kept('histories'),
-    manifests: kept('manifests'),
-    remote: kept('remote')
-  }, 0)
+  await saveText(cache.file, cacheText(cache))
 }
 
 export async function writeNew(file, text, created = () => {}) {
@@ -1417,8 +1428,18 @@ export function transcriptRecords(consume, reject = () => {}, check = () => {}) 
   }
 }
 
+async function readLines(file, consume) {
+  const data = await readFile(file)
+  for (let start = 0; start <= data.length;) {
+    const newline = data.indexOf(10, start), end = newline < 0 ? data.length : newline
+    productive()
+    consume(data.toString('utf8', start, end))
+    start = end + 1
+  }
+  return sha(data)
+}
+
 export async function scan(file) {
-  const raw = await readFile(file, 'utf8')
   const ids = []
   const forked = new Map()
   let invalid = 0
@@ -1427,21 +1448,20 @@ export async function scan(file) {
     ids.push(e.uuid)
     if (typeof e.forkedFrom?.messageUuid === 'string') forked.set(e.uuid, e.forkedFrom)
   }, () => { invalid++ })
-  for (const line of raw.split('\n')) { productive(); records.write(line) }
+  const digest = await readLines(file, line => records.write(line))
   records.end()
-  return { file, sha: sha(raw), ids, forked, invalid }
+  return { file, sha: digest, ids, forked, invalid }
 }
 
 async function load(file) {
-  const raw = await readFile(file, 'utf8')
   const entries = []
   let invalid = 0
   const records = transcriptRecords(e => {
     if (e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
   }, () => { invalid++ })
-  for (const line of raw.split('\n')) { productive(); records.write(line) }
+  const digest = await readLines(file, line => records.write(line))
   records.end()
-  return { sha: sha(raw), entries, invalid }
+  return { sha: digest, entries, invalid }
 }
 
 const without = (entry, keys) => {

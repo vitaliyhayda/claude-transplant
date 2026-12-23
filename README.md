@@ -266,6 +266,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | Trust the `lastActiveOrg` cookie for the active organization | Stale after an in-Desktop switch, so it is only a fallback to the log |
 | Require `/usr/bin/lockf` on every macOS version | macOS 14.5 lacks it, so bundled Perl takes the same kernel lock |
 | Require a deleted routine's registration to move its archived runs | Runs of a routine in no registry, without notification routes, forks or scheduler state, move cold like any archived chat |
+| Read a transcript into one string | V8 caps a string at 536,870,888 characters in Node 23, so a longer transcript fails with `Invalid string length` and its forks wait on a parent that never moves |
 | Raise each history's memory limit independently | Concurrent reads multiply memory use, so one process budget is shared and concurrency drops under pressure |
 | Append the bridge clear to an SSH session's local transcript | Desktop extends that mirror past the local size, so the next remote write leaves an unparseable fragment |
 | Rescue copies of unproven Remote Control mirrors | Four of four rescue decisions were false positives that only made duplicates |
