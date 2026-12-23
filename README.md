@@ -61,19 +61,23 @@ From this repo instead of npm: `npx github:vitaliyhayda/claude-transplant` (appe
 - Held sessions move once their workers stop. Cloud cleanup retries under the signed-in login, and cleanup for another login waits for that sign-in unless Leave old copies and move skips it. While Claude starts, the panel says Waiting for Claude instead of asking you to sign in.
 - Starts at login and shows estimated progress. Large transcripts advance the percentage as they are read. The session count changes only after a record is processed.
 - After a successful Move or Finish that places sessions, the panel opens Claude in the background if it is closed. If opening fails, click Open Claude. That button never repeats the transfer. Pending cloud checks are shown separately.
-- Updates show the current step and elapsed time. A version change can reuse the installed binary when the Swift source, architecture and binary still match. The first upgrade from an older app still shows its old update screen.
+- Updates show the current step and elapsed time. A version change can reuse the installed binary when the Swift source, compiler options, architecture and binary still match. Builds use a staged bundle before replacing the app. The first upgrade from an older app still shows its old update screen.
 - Bundles its own CLI, so rerun `menubar` after upgrading.
 - The app binary's `--demo <dir>` renders the frames of the animation above.
 
 ### Phone names after a move
 
-After a menu bar move, sign in to the destination in Desktop and enable Remote Control. The menu bar checks new connections for the latest verified move even with the panel closed. It uses the Desktop title when the phone shows a generated name. Details reports restored names or a failed check.
+After a menu bar move, sign in to the destination in Desktop and enable Remote Control. The menu bar checks new connections even with the panel closed, only when the latest move receipt is verified with no held sessions, stopped local work or recovery in progress. It does not fall back to an earlier verified move. It uses the Desktop title when the phone shows a generated name. Details reports restored names or a failed check.
 
 This applies to new moves made with the menu bar or `--cloud`. Local-only moves and older receipts stay untouched. A single new Remote Control ID must match the moved Desktop record, account and organization. The Desktop title must still match the receipt.
 
-Claude does not always identify a generated name. The app also recognizes placeholders based on this Mac's hostname or `mac-lan`, and short labels followed by a local address such as `Q42 on 127.0.0.1:8080`. A name you chose that looks like a placeholder can match on the first check. After that, manual edits on the same link stay put.
+Claude does not always identify a generated name. The app also recognizes placeholders based on this Mac's hostname or `mac-lan`, and short labels followed by a loopback address and port. A name you chose that looks like a placeholder can match on the first check, unless the server explicitly says it is not generated. Such manual titles are settled without a write. After a write attempt, manual edits on the same link stay put.
 
-For a manual check, run `claude-transplant phone-names --dry-run` to count candidates, then `claude-transplant phone-names` to apply. The app records a bridge before sending its title, checks the result and never repeats a rename for that link on the same receipt. If confirmation fails, check the phone. Undo does not revert remote titles.
+Automatic checks select at most one link per poll and release the move lock afterward. Each unchanged link gets up to three checks per app run, at least five minutes apart, including missing links and failed reads. Another link can run on the next poll. A new link key gets its own allowance. Queued Move and Update continue when the check ends.
+
+For a manual batch, run `claude-transplant phone-names --dry-run` to count candidates without sending titles or changing the receipt, then `claude-transplant phone-names` to apply. Manual checks remain available after automatic retries stop. Both require a complete Remote Control listing. A response with 100 sessions stops the check without renaming anything.
+
+All final checks run before a write is durably marked. A preflight failure leaves the write available for retry. Immediately before sending a title, the app saves the bridge ID and old remote title in `phoneNames.attempted` in the local receipt. Titles can be private. They are not logged by this feature. An attempted write is never retried, including after failed readback. If confirmation fails, check the phone and use `previousTitle` from the receipt for manual recovery if needed. Undo does not revert remote titles. A phone edit can still race the last check.
 
 ## CLI
 
@@ -103,7 +107,7 @@ To    ↑↓ move · enter confirm
 | `accounts` | list accounts, may read identity and organization memberships from claude.ai using Desktop's cookie database and Safe Storage in Keychain |
 | `menubar` | install the menubar app, `--snapshot <png>` renders the live panel, `--remove` uninstalls |
 | `--from <match> --to <match>` | skip the picker, repeat `--from`, match on email, org name, or uuid prefix |
-| `phone-names` | restore eligible Remote Control names for the latest move, `--dry-run` counts candidates |
+| `phone-names` | restore eligible Remote Control names for the latest receipt once verified with no held work, `--dry-run` counts candidates without writes |
 | `--cloud` | reconcile the active source's Remote Control copies, queue the rest and enable destination phone name checks |
 | `--json` | one event per line |
 
@@ -122,7 +126,7 @@ Every command may write the tool's own folder, `~/Library/Application Support/cl
 | Command | Beyond the tool's own folder |
 |---|---|
 | `accounts` | may read Desktop's cookie database and Safe Storage key from macOS Keychain to fetch identity and organization memberships from claude.ai, as does the panel |
-| `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
+| `--dry-run`, `--version`, `keep-local` | nothing, except `--dry-run --cloud` and `phone-names --dry-run` read Remote Control metadata over the network |
 | `restart` without a token | nothing beyond the recovery above |
 | move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts |
 | `--restart-approved <token>` | quits and reopens Claude Desktop around the operation |
@@ -298,6 +302,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 - Remote Control ownership does not transfer. Re-enable it per session under the destination account.
 - Artifact ownership, versions, comments, and share links stay with the original account.
 - Remote Control uses private Claude endpoints and fails closed if their shape or auth changes.
+- Remote Control listings with 100 sessions stop cloud checks and phone name restoration without writes. Pagination beyond that safety limit is unsupported.
 - Remote history reads stop at 1m events, and one operation aims to stay under 20% of RAM, a target the OS does not enforce. A history over a limit pauses until something changes or you retry, and an incomplete check never authorizes cleanup.
 - A filesystem call that never returns is not detected, so it can stall a move.
 - Subagent coverage from retained histories after a CLI identity change is unsupported.

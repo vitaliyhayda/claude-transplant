@@ -5094,37 +5094,43 @@ export function restorePhoneNames(paths, options = {}) {
     const { receipt, file } = await latestReceipt(paths) ?? {}
     const destination = async () => (await accounts(paths, options.processes)).find(row => row.active)
     const active = await destination()
-    const links = phoneLinks(receipt, active)
+    const links = phoneLinks(receipt, active).filter(link => !options.automatic || phoneKey(receipt, [link]) === options.automatic)
     const result = { key: phoneKey(receipt, links), eligible: 0, restored: 0 }
     if (!links.length) return result
     const cloud = options.cloud ?? await cloudClient(paths, active)
     if (!sameAccount(active, cloud)) throw new Error('Remote Control account changed')
     const listed = await cloud.list()
-    const eligible = remote => remoteBridge(remote) && remote.title_generated !== false && typeof remote.title === 'string' &&
+    const eligible = remote => remoteBridge(remote) && typeof remote.title === 'string' &&
       milliseconds(remote.created_at) >= receipt.phoneNames.since
+    const generated = remote => remote.title_generated !== false && (remote.title_generated === true || machineTitle(remote.title))
+    const sameRemote = (current, before) => eligible(current) && remoteId(current.id) === remoteId(before.id) && current.created_at === before.created_at
     const checked = []
-    for (const link of links) {
+    for (const link of options.automatic ? links.slice(0, 1) : links) {
       const matches = listed.filter(row => remoteId(row?.id) === link.id)
       if (matches.length !== 1 || !eligible(matches[0])) continue
       const before = matches[0]
-      if (before.title === link.title || !(before.title_generated === true || machineTitle(before.title))) {
+      const settled = remote => {
+        if (remote.title !== link.title && generated(remote)) return false
         checked.push(link.id)
-        continue
+        return true
       }
+      if (settled(before)) continue
       const current = await cloud.session(link.id)
-      if (!eligible(current) || remoteId(current.id) !== link.id || current.title !== before.title || current.created_at !== before.created_at) continue
-      if (!phoneLinks(receipt, await destination()).some(row => stable(row) === stable(link))) continue
+      if (!sameRemote(current, before) || settled(current) || current.title !== before.title) continue
       const { signature } = await artifactStat(await mappedPath(link.file))
-      result.eligible++
-      if (options.dry) continue
-      receipt.phoneNames.checked.push(link.id)
-      await saveJson(file, receipt, 2, true)
       const final = await cloud.session(link.id)
-      if (!eligible(final) || remoteId(final.id) !== link.id || final.title !== current.title || final.created_at !== current.created_at) continue
+      if (!sameRemote(final, current) || settled(final) || final.title !== current.title) continue
+      if (!phoneLinks(receipt, await destination()).some(row => stable(row) === stable(link))) continue
       if (!sameAccount(active, await signedIn(paths, options.processes))) throw new Error('Claude account switched during phone name check')
       const record = JSON.parse(await readRegular(link.file, signature))
       if (record.sessionId !== link.sessionId || record.cliSessionId !== link.cliSessionId || record.title !== link.title ||
           record.isArchived !== false || record.titleRenamedRemotely || record.bridgeSessionIds?.length !== 1 || remoteId(record.bridgeSessionIds[0]) !== link.id) continue
+      result.eligible++
+      if (options.dry) continue
+      receipt.phoneNames.checked.push(link.id)
+      receipt.phoneNames.attempted ??= []
+      receipt.phoneNames.attempted.push({ id: link.id, previousTitle: final.title })
+      await saveJson(file, receipt, 2, true)
       await cloud.rename(link.id, link.title)
       const after = await cloud.session(link.id)
       if (remoteId(after.id) !== link.id || after.title !== link.title) throw new Error('Remote Control did not confirm the new title')
@@ -5374,8 +5380,9 @@ const plist = (dict) => {
   ].join('\n')
 }
 
+const menubarSwiftFlags = ['-Onone', '-parse-as-library']
 const compileMenubar = (source, binary) => {
-  const build = spawnSync('swiftc', ['-Onone', '-parse-as-library', '-o', binary, source], { encoding: 'utf8' })
+  const build = spawnSync('swiftc', [...menubarSwiftFlags, '-o', binary, source], { encoding: 'utf8' })
   if (build.error) throw new Error('swiftc not found, run xcode-select --install')
   if (build.status !== 0) throw new Error(`swiftc failed\n${build.stderr.trim()}`)
 }
@@ -5410,7 +5417,7 @@ async function menubar(paths, remove, snapshot) {
     }
     return `snapshot written | ${output}`
   }
-  const key = sha(await readFile(source))
+  const key = sha(stable([await readFile(source, 'utf8'), menubarSwiftFlags]))
   const buildKey = async file => [key, process.arch, sha(await readRegular(file))].join(':')
   const built = path.join(app, 'Contents/Resources/build.sha256')
   const fresh = `${app}.building`
@@ -5456,7 +5463,7 @@ async function menubar(paths, remove, snapshot) {
 }
 
 function parse(argv) {
-  const args = { from: [], to: null, cmd: null, dry: false, cloud: false, json: false, help: false, version: false, remove: false, snapshot: null, restartApproved: null, moveOnly: false, leaveChecks: [] }
+  const args = { from: [], to: null, cmd: null, dry: false, cloud: false, json: false, help: false, version: false, remove: false, snapshot: null, restartApproved: null, moveOnly: false, leaveChecks: [], automatic: null }
   const value = (i) => { if (argv[i] === undefined || argv[i].startsWith('-')) throw new Error(`${argv[i - 1]} needs a value`); return argv[i] }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -5467,6 +5474,7 @@ function parse(argv) {
     else if (a === '--move-only') args.moveOnly = true
     else if (a === '--restart-approved') args.restartApproved = value(++i)
     else if (a === '--leave-check') args.leaveChecks.push(value(++i))
+    else if (a === '--automatic') args.automatic = value(++i)
     else if (a === '--json') args.json = true
     else if (a === '--remove') args.remove = true
     else if (a === '--snapshot') args.snapshot = value(++i)
@@ -5479,6 +5487,7 @@ function parse(argv) {
   if ((args.help || args.version) && argv.length > 1) throw new Error(`${args.help ? '--help' : '--version'} goes alone`)
   const incompatible = args.from.length || args.to || args.dry || args.cloud || args.remove || args.snapshot
   if (args.cmd === 'phone-names' && (args.from.length || args.to || args.cloud || args.remove || args.snapshot || args.restartApproved || args.moveOnly)) throw new Error('phone-names accepts only --dry-run and --json')
+  if (args.automatic != null && (args.cmd !== 'phone-names' || args.dry || !/^[a-f0-9]{64}$/.test(args.automatic))) throw new Error('--automatic requires phone-names and a current link key without --dry-run')
   if (['accounts', 'keep-local', 'sweep'].includes(args.cmd) && (incompatible || args.restartApproved || args.moveOnly)) throw new Error(`${args.cmd} accepts only --json`)
   if (['finish', 'undo'].includes(args.cmd) && (incompatible || args.cmd === 'undo' && args.moveOnly)) throw new Error(`${args.cmd} accepts only --json and --restart-approved`)
   if (args.restartApproved != null && !/^[a-f0-9]{64}$/.test(args.restartApproved)) throw new Error('restart approval token must be the one displayed by the engine')
@@ -5566,7 +5575,7 @@ async function main(argv) {
     out.write(`\n  receipt     ${file}\n  undo        npx claude-transplant undo\n${note ? `  then        ${note}\n` : ''}`)
   }
   if (args.cmd === 'phone-names') {
-    const result = await restorePhoneNames(paths, { dry: args.dry })
+    const result = await restorePhoneNames(paths, { dry: args.dry, automatic: args.automatic })
     if (args.json) return emit(result)
     return out.write(`${quantity(args.dry ? result.eligible : result.restored, 'phone name')} ${args.dry ? 'eligible' : 'restored'}\n`)
   }
@@ -5740,7 +5749,8 @@ async function main(argv) {
       const summary = latest?.receipt ? receiptSummary(latest.receipt) : null
       const done = summary && !deferred && !recoveryProblem && !needsRecovery(latest.receipt) && finishOkay(latest.receipt) ? all.find(row => sameAccount(row, latest.receipt.toAccount ?? {}))?.label ?? latest.receipt.to : null
       const destination = all.find(account => account.active)
-      const phoneTitleKey = phoneKey(latest?.receipt, phoneLinks(latest?.receipt, destination))
+      const links = phoneLinks(latest?.receipt, destination)
+      const phoneTitleKeys = links.map(link => phoneKey(latest.receipt, [link]))
       const involved = row => [...(deferred?.sources ?? []), deferred?.receipt.toAccount].some(other => other && sameAccount(other, row))
       return emit(all.filter(row => !idleStray(row) || involved(row)).map(({ account, org, email, orgName, label, stats, active, signedIn, identityState, sessions, unreadable, activeAt, stray }) => {
         const source = deferred?.sources.find((candidate) => sameAccount(candidate, { account, org }))
@@ -5770,7 +5780,7 @@ async function main(argv) {
           pendingWaiting: waiting,
           pendingCancel: source && deferred.mode === 'cloud' ? cloudCancelToken(latest.file, source) : null,
           kept: Boolean(latest?.receipt?.cloudChecks?.some(check => sameAccount(check, { account, org }) && check.status === 'cancelled')),
-          phoneTitleKey: active ? phoneTitleKey : undefined,
+          phoneTitleKeys: active ? phoneTitleKeys : undefined,
           receiptMoved: summary?.moved ?? null,
           receiptSummary: summary,
           receiptDone: done,

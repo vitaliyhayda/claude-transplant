@@ -2233,30 +2233,37 @@ async function identityFixture(h) {
   return { started, processes, event, init, write }
 }
 
-async function phoneFixture(cloudRequested = true) {
+async function phoneFixture(cloudRequested = true, count = 1) {
   const h = await home(), f = await identityFixture(h)
-  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
   const title = 'Project status'
-  await h.record('T', SOURCE, rehomeRecord({ title, titleSource: 'auto', bridgeSessionIds: ['session_old'] }))
+  for (let i = 1; i <= count; i++) {
+    await h.write(id(i), [entry('user', i, null, id(i))])
+    await h.record('T', id(i), rehomeRecord({ title, titleSource: 'auto', bridgeSessionIds: [i === 1 ? 'session_old' : `session_old${i}`] }))
+  }
   const all = await accounts(h.paths, f.processes)
   const moved = await executeMove([all.find(a => a.account === h.acct.T)], all.find(a => a.account === h.acct.P), h.paths, { processes: f.processes, cloudRequested })
-  const source = moved.receipt.sessions[0], file = source.record
-  const record = { ...JSON.parse(await readFile(file)), bridgeSessionIds: ['session_new'] }
-  await writeFile(file, JSON.stringify(record))
-  const remote = remoteSession({ id: 'cse_new', title: 'Q42 on 127.0.0.1:8080', created_at: new Date().toISOString() })
+  const remotes = []
+  for (const [i, source] of moved.receipt.sessions.entries()) {
+    const link = i ? `session_new${i}` : 'session_new'
+    const record = { ...JSON.parse(await readFile(source.record)), bridgeSessionIds: [link] }
+    await writeFile(source.record, JSON.stringify(record))
+    remotes.push(remoteSession({ id: link.replace('session_', 'cse_'), title: 'fixture on localhost:43210', created_at: new Date().toISOString() }))
+  }
+  const file = moved.receipt.sessions[0].record, record = JSON.parse(await readFile(file)), remote = remotes[0]
   const writes = []
-  const cloud = cloudFixture(h, { list: async () => [{ ...remote }], session: async () => ({ ...remote }),
-    rename: async (id, name) => { writes.push([id, name]); remote.title = name } })
-  const run = dry => restorePhoneNames(h.paths, { cloud, processes: f.processes, dry })
-  return { h, f, moved, record, remote, cloud, run, file, title, writes }
+  const find = id => remotes.find(row => row.id.replace('cse_', 'session_') === id)
+  const cloud = cloudFixture(h, { list: async () => remotes.map(row => ({ ...row })), session: async id => ({ ...find(id) }),
+    rename: async (id, name) => { writes.push([id, name]); find(id).title = name } })
+  const run = (dry, automatic) => restorePhoneNames(h.paths, { cloud, processes: f.processes, dry, automatic })
+  const started = new Date(f.started).toString().replace(/^(\w+ \w+ \d+) (\d+) ([\d:]+).*$/, '$1 $3 $2')
+  const setup = processSetup({ list: `500 1 ${started} /Applications/Claude.app/Contents/MacOS/Claude`, commands: `500 1 ${started} Claude` })
+  const keys = async () => JSON.parse((await cli(h.root, ['accounts', '--json'], setup)).stdout).flatMap(row => row.phoneTitleKeys ?? [])
+  return { h, f, moved, record, remote, cloud, run, file, title, writes, keys, setup }
 }
 
 test('phone names match new destination links, leave manual renames alone and never change local history', async () => {
-  const { h, f, moved, file, record, title, remote, writes, run } = await phoneFixture()
+  const { h, moved, file, record, title, remote, writes, run, keys } = await phoneFixture()
   const before = await readFile(moved.file), local = await readFile(file), transcript = await readFile(moved.receipt.sessions[0].targetTranscript)
-  const started = new Date(f.started).toString().replace(/^(\w+ \w+ \d+) (\d+) ([\d:]+).*$/, '$1 $3 $2')
-  const setup = processSetup({ list: `500 1 ${started} /Applications/Claude.app/Contents/MacOS/Claude`, commands: `500 1 ${started} Claude` })
-  const keys = async () => JSON.parse((await cli(h.root, ['accounts', '--json'], setup)).stdout).flatMap(row => row.phoneTitleKey ?? [])
   const preview = await run(true)
   assert.equal(preview.eligible, 1)
   assert.deepEqual(await keys(), [preview.key])
@@ -2286,10 +2293,12 @@ test('phone names require one live owner, a verified move and an unchanged remot
   const originalReceipt = await readFile(moved.file)
   for (const change of [{ title: 'Chosen on phone' }, { title: 'other-host-quiet-lake' }, { title_generated: false },
     { tags: [] }, { status: 'archived' }, { environment_kind: 'cloud' }, { created_at: '2020-01-01T00:00:00Z' }]) {
+    await writeFile(moved.file, originalReceipt)
     cloud.list = async () => [{ ...remote, ...change }]
     cloud.session = async () => ({ ...remote, ...change })
     assert.equal((await run()).restored, 0)
   }
+  await writeFile(moved.file, originalReceipt)
   cloud.list = async () => [{ ...initial }]
   cloud.session = async () => ({ ...initial })
   for (const patch of [{ isArchived: true }, { titleRenamedRemotely: true }, { title: 'Edited' }, { cliSessionId: id(512) },
@@ -2323,9 +2332,134 @@ test('phone names require one live owner, a verified move and an unchanged remot
   assert.deepEqual(writes, [])
 })
 
+test('phone names retry preflight failures without consuming the write attempt', async () => {
+  for (const failure of ['server read', 'server title', 'identity', 'ownership', 'record', 'file replacement']) {
+    const { h, f, cloud, run, moved, file, record, remote, writes } = await phoneFixture()
+    const before = await readFile(moved.file), read = cloud.session
+    let reads = 0
+    cloud.session = async sessionId => {
+      if (++reads === 2) {
+        if (failure === 'server read') throw new Error('synthetic preflight failure')
+        if (failure === 'server title') return { ...remote, title: 'mac-lan-other-label' }
+        if (failure === 'identity') await f.write(f.init(0, h.acct.T, h.org.T))
+        if (failure === 'ownership') await h.record('P', id(512), rehomeRecord({ bridgeSessionIds: ['cse_new'] }))
+        if (failure === 'record') await writeFile(file, JSON.stringify({ ...record, title: 'Edited locally' }))
+        if (failure === 'file replacement') {
+          await rename(file, file + '.old')
+          await writeFile(file, JSON.stringify(record))
+        }
+      }
+      return read(sessionId)
+    }
+    if (failure === 'server read') await assert.rejects(run(), /synthetic preflight failure/)
+    else if (failure === 'file replacement') await assert.rejects(run(), /regular file changed/)
+    else assert.equal((await run()).restored, 0, failure)
+    assert.deepEqual(await readFile(moved.file), before, failure)
+    assert.deepEqual(writes, [], failure)
+    cloud.session = read
+    await f.write(f.init())
+    if (failure === 'ownership') await unlink(path.join(h.dir('P'), 'local_' + id(512) + '.json'))
+    if (failure === 'record') await writeFile(file, JSON.stringify(record))
+    assert.equal((await run()).restored, 1, failure)
+    assert.equal(writes.length, 1)
+  }
+})
+
+test('phone names persist recovery titles and never retry uncertain writes', async () => {
+  for (const failure of ['write', 'readback', 'mismatch']) {
+    const { cloud, run, moved, remote, writes } = await phoneFixture()
+    const previousTitle = remote.title, write = cloud.rename, read = cloud.session
+    cloud.rename = async (...args) => {
+      const names = (await readReceipt(moved.file)).phoneNames
+      assert.deepEqual(names.checked, ['session_new'])
+      assert.deepEqual(names.attempted, [{ id: 'session_new', previousTitle }])
+      await write(...args)
+      if (failure === 'write') throw new Error('synthetic uncertain write')
+    }
+    cloud.session = async id => {
+      if (writes.length) {
+        if (failure === 'readback') throw new Error('synthetic failed readback')
+        if (failure === 'mismatch') return { ...remote, title: previousTitle }
+      }
+      return read(id)
+    }
+    await assert.rejects(run(), /synthetic|did not confirm/)
+    assert.equal((await run()).restored, 0)
+    assert.equal(writes.length, 1, failure)
+    assert.deepEqual((await readReceipt(moved.file)).phoneNames.attempted, [{ id: 'session_new', previousTitle }])
+  }
+})
+
+test('phone names settle explicit manual titles and keep dry runs read only', async () => {
+  for (const [change, at] of [[{ title_generated: false }, 0], [{ title_generated: false }, 1], [{ title_generated: false }, 2],
+    [{ title_generated: false, title: 'mac-lan-chosen-name' }, 2],
+    [{ title: 'Chosen on phone' }, 0], [{ title: 'Project status', title_generated: true }, 0]]) {
+    const { run, remote, moved, writes, keys, cloud } = await phoneFixture()
+    let reads = 0
+    const read = cloud.session
+    if (at) cloud.session = async id => ({ ...await read(id), ...(++reads === at ? change : {}) })
+    else Object.assign(remote, change)
+    const before = await readFile(moved.file), key = await keys()
+    assert.equal((await run(true)).eligible, 0)
+    assert.deepEqual(await readFile(moved.file), before)
+    assert.deepEqual(await keys(), key)
+    reads = 0
+    assert.equal((await run()).restored, 0)
+    assert.deepEqual((await readReceipt(moved.file)).phoneNames.checked, ['session_new'])
+    assert.equal((await readReceipt(moved.file)).phoneNames.attempted, undefined)
+    assert.deepEqual(await keys(), [])
+    Object.assign(remote, { title: 'mac-lan-quiet-lake', title_generated: true })
+    assert.equal((await run()).restored, 0)
+    assert.deepEqual(writes, [])
+  }
+})
+
+test('phone names bound automatic checks to one fresh link without starving other links or limiting manual batches', async () => {
+  const { h, run, cloud, moved, writes, keys, file, record, setup } = await phoneFixture(true, 4)
+  const current = await keys(), read = cloud.session, list = cloud.list, reads = []
+  assert.equal(current.length, 4)
+  const receipt = await readFile(moved.file)
+  cloud.list = async () => []
+  assert.equal((await run(false, current[0])).restored, 0)
+  assert.deepEqual(await readFile(moved.file), receipt)
+  assert.deepEqual(await keys(), current)
+  cloud.list = async () => { reads.push('list'); return list() }
+  cloud.session = async id => {
+    reads.push(id)
+    if (id === 'session_new') throw new Error('synthetic unavailable link')
+    return read(id)
+  }
+  assert.equal((await run(false, '0'.repeat(64))).key, null)
+  assert.deepEqual(reads, [])
+  await assert.rejects(run(false, current[0]), /synthetic unavailable link/)
+  reads.length = 0
+  assert.equal((await run(false, current[1])).restored, 1)
+  assert.deepEqual(reads, ['list', 'session_new1', 'session_new1', 'session_new1'])
+  assert.equal(writes.length, 1)
+  await writeFile(file, JSON.stringify({ ...record, bridgeSessionIds: ['session_replaced'] }))
+  reads.length = 0
+  assert.equal((await run(false, current[0])).key, null)
+  assert.deepEqual(reads, [])
+  await writeFile(file, JSON.stringify(record))
+  cloud.session = read
+  const before = await readFile(moved.file)
+  assert.equal((await run(true)).eligible, 3)
+  assert.deepEqual(await readFile(moved.file), before)
+  assert.equal(writes.length, 1)
+  for (const args of [['phone-names', '--automatic', 'bad'], ['phone-names', '--automatic', ''], ['phone-names', '--automatic', current[0], '--dry-run'], ['accounts', '--automatic', current[0]]]) {
+    const result = await cli(h.root, args, setup)
+    assert.notEqual(result.code, 0)
+    assert.match(result.stderr, /--automatic requires/)
+  }
+  assert.equal((await run()).restored, 3)
+  assert.equal(writes.length, 4)
+  assert.deepEqual(await keys(), [])
+})
+
 test('phone title writes use the verified organization and require server readback', async t => {
   const { h, f, moved, remote, title } = await phoneFixture()
   const calls = []
+  let full = true
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const endpoint = new URL(url).pathname
     if (endpoint === '/api/account') return Response.json({ uuid: h.acct.P })
@@ -2337,10 +2471,15 @@ test('phone title writes use the verified organization and require server readba
       assert.deepEqual((await readReceipt(moved.file)).phoneNames.checked, ['session_new'])
       calls.push(endpoint)
     }
-    return Response.json(endpoint === '/v1/code/sessions' ? { data: [remote] } : remote, { headers: { 'anthropic-organization-id': h.org.P } })
+    return Response.json(endpoint === '/v1/code/sessions' ? { data: Array(full ? 100 : 1).fill(remote) } : remote, { headers: { 'anthropic-organization-id': h.org.P } })
   })
   const client = await cloudClient(h.paths, null, { active: await signedIn(h.paths, f.processes), cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' })
   const run = () => restorePhoneNames(h.paths, { processes: f.processes, cloud: client })
+  const before = await readFile(moved.file)
+  await assert.rejects(run(), /session list reached its safety limit/)
+  assert.deepEqual(await readFile(moved.file), before)
+  assert.deepEqual(calls, [])
+  full = false
   await assert.rejects(run(), /did not confirm/)
   assert.equal((await run()).restored, 0)
   assert.equal(calls.length, 1)
@@ -10475,7 +10614,8 @@ function wordingFixtures() {
     { name: '50-limit-and-sign-in', screen: 'needs a sign-in', accounts: limitAndSignIn, contains: ['361 sessions moved\n3 old copies need checking', 'exceeds the history limit'], primary: null },
     { name: '51-recorded-result', screen: 'moved', accounts: recorded, contains: [`Done. 499 sessions are now in ${base[1].label}.\nHistory verified`], primary: 'Move' },
     { name: '52-waiting-for-claude', accounts: starting, contains: ['361 sessions moved\nWaiting for Claude.'], primary: null },
-    { name: '53-other-login-and-unfinished-local', screen: 'needs a sign-in', accounts: unfinished, contains: ['272 sessions moved\n3 old copies need checking'], primary: null }
+    { name: '53-other-login-and-unfinished-local', screen: 'needs a sign-in', accounts: unfinished, contains: ['272 sessions moved\n3 old copies need checking'], primary: null },
+    { name: '54-updating', update: true, contains: ['Updating to 4.10.0', 'Building menu bar app'], primary: null }
   ]
   return rows.map(row => ({ ...row, accounts: row.accounts ?? base, operation: row.operation ?? ['--from', 'work personal', '--to', 'work company', '--cloud', '--json'], event: row.event ? JSON.stringify(row.event) : null }))
 }
@@ -10534,13 +10674,85 @@ async function swiftFixtureSource() {
 @MainActor var launches: [(Process, (Int32, String) -> Void, (String) -> Void)] = []
 extension Model {
     func checkSweep() { sweep() }
-    func checkPhones() { checkPhoneNames() }
+    func checkPhones(_ now: Date = Date()) { checkPhoneNames(now: now) }
     func checkFinish(_ status: Int32) { finish(status, "fixture failure") }
     func checkOperation(_ args: [String]) { operationArgs = args }
     func checkCancel(_ plan: Event) { cancelRestart(plan) }
 }
 `
 }
+
+test('Swift phone name checks cap each link, preserve cadence and yield to queued moves and updates', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ct-swift-phones-')), file = path.join(root, 'checks.swift'), binary = path.join(root, 'checks')
+  await writeFile(file, await swiftFixtureSource() + String.raw`
+@main
+struct PhoneChecks {
+    @MainActor static func main() {
+        let now = Date()
+        let model = Model(demo: Demo.accounts)
+        model.accounts[0].phoneTitleKeys = ["first", "second", "missing", "unresolved"]
+        for attempt in 0..<3 {
+            let at = now.addingTimeInterval(Double(attempt * 300))
+            for key in model.accounts[0].phoneTitleKeys! {
+                model.checkPhones(at)
+                precondition(requests.count == 1 && requests[0].0 == ["phone-names", "--automatic", key, "--json"] && model.sweeping)
+                let request = requests.removeFirst()
+                if key == "first" { request.2(1, "synthetic read failure") }
+                else { request.1("{\"key\":\"" + key + "\",\"restored\":0}"); request.2(0, "") }
+                precondition(!model.sweeping && model.canMutate)
+            }
+            model.checkPhones(at.addingTimeInterval(299))
+            precondition(requests.isEmpty)
+        }
+        model.checkPhones(now.addingTimeInterval(900))
+        precondition(requests.isEmpty)
+        model.accounts[0].phoneTitleKeys = nil
+        model.checkPhones(now.addingTimeInterval(1000))
+        model.accounts[0].phoneTitleKeys = ["first"]
+        model.checkPhones(now.addingTimeInterval(1200))
+        precondition(requests.isEmpty)
+        let refreshed = model.accounts.map { account in
+            ["account": account.account, "org": account.org, "label": account.label, "active": account.active == true, "phoneTitleKeys": ["first"]] as [String: Any]
+        }
+        model.refresh()
+        let refresh = requests.removeFirst()
+        refresh.1(String(data: try! JSONSerialization.data(withJSONObject: refreshed), encoding: .utf8)!)
+        refresh.2(0, "")
+        model.checkPhones(now.addingTimeInterval(1200))
+        precondition(requests.isEmpty)
+        model.accounts[0].phoneTitleKeys = ["new"]
+        model.checkPhones(now.addingTimeInterval(1200))
+        precondition(requests.count == 1)
+        requests.removeFirst().2(1, "synthetic failure")
+        let move = Model(demo: Demo.accounts)
+        move.accounts[0].phoneTitleKeys = ["move"]
+        move.selectTarget(Demo.accounts[2].id)
+        move.checkPhones(now)
+        move.move()
+        precondition(move.running && move.sweeping && requests.count == 1)
+        requests.removeFirst().2(1, "synthetic read failure")
+        precondition(!move.sweeping && requests.count == 1 && requests[0].0.contains("--from"))
+        requests = []
+        let update = Model(demo: Demo.accounts)
+        update.config = Config(node: "/bin/sh", script: "/fixture/transplant.js")
+        update.accounts[0].phoneTitleKeys = ["update"]
+        update.checkForUpdate()
+        fetches.removeFirst()("4.10.0")
+        update.checkPhones(now)
+        update.update()
+        precondition(update.updateProgress?.step == "Finishing the background check" && launches.isEmpty)
+        requests.removeFirst().2(1, "synthetic read failure")
+        precondition(!update.sweeping && launches.count == 1 && update.updateProgress?.step == "Getting the update")
+        update.checkPhones(now.addingTimeInterval(300))
+        precondition(requests.isEmpty)
+        print("Swift phone checks passed")
+    }
+}
+`)
+  await promisify(execFile)('/usr/bin/swiftc', ['-parse-as-library', '-o', binary, file])
+  const { stdout } = await promisify(execFile)(binary)
+  assert.match(stdout, /Swift phone checks passed/)
+})
 
 test('Swift section 1 wording states render the production panel and restart prompt', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'ct-section1-panels-'))
@@ -10558,6 +10770,7 @@ struct WordingFixture: Decodable {
     let expanded: Bool?
     let background: Bool?
     let suppressed: Bool?
+    let update: Bool?
     let contains: [String]
     let primary: String?
     let screen: String?
@@ -10606,8 +10819,17 @@ struct WordingChecks {
                         if event.live != true { model.checkFinish(event.ok == false ? 1 : 0) }
                     }
                 }
+                if fixture.update == true {
+                    model.config = Config(node: "/bin/sh", script: "/fixture/transplant.js")
+                    model.checkForUpdate()
+                    fetches.last!("4.10.0")
+                    model.update()
+                    launches.last!.2("Building menu bar app")
+                    precondition(model.updating && !model.canMutate)
+                }
                 model.detailsExpanded = fixture.expanded == true
                 text = ([model.visibleCompletion?.summary, model.visibleCompletion?.detail, model.statusHeadline, model.statusDetail].compactMap { $0 } + model.detailLines.map(\.1)).joined(separator: "\n")
+                if let update = model.updateProgress { text += "\nUpdating to \(update.version)\n" + update.step }
                 if model.running { precondition(model.statusHeadline == model.moveProgress.detail && model.statusDetail == nil, fixture.name + ": " + text) }
                 if let screen = fixture.screen { precondition(model.screen?.rawValue == screen, fixture.name + ": " + (model.screen?.rawValue ?? "none")) }
                 if ["44-login-retry", "45-memory-retry", "46-history-limit"].contains(fixture.name) {
@@ -11752,14 +11974,14 @@ struct StateChecks {
         let phones = Model(demo: Demo.accounts)
         phones.checkPhones()
         precondition(requests.isEmpty)
-        phones.accounts[0].phoneTitleKey = "first"
+        phones.accounts[0].phoneTitleKeys = ["first"]
         phones.checkPhones()
-        precondition(requests.count == 1 && requests[0].0 == ["phone-names", "--json"] && phones.sweeping)
+        precondition(requests.count == 1 && requests[0].0 == ["phone-names", "--automatic", "first", "--json"] && phones.sweeping)
         requests[0].1(#"{"key":"first","restored":1}"#)
         requests.removeFirst().2(0, "")
         phones.checkPhones()
         precondition(requests.isEmpty && !phones.sweeping && phones.detailLines.contains { $0.1 == "1 phone name restored." })
-        phones.accounts[0].phoneTitleKey = "next"
+        phones.accounts[0].phoneTitleKeys = ["next"]
         phones.checkPhones()
         precondition(requests.count == 1)
         requests.removeFirst().2(1, "error")
@@ -12247,6 +12469,7 @@ test('synthetic menubar installation reports the package version without invokin
       if (file === 'swiftc') {
         if (!args.includes('-Onone')) throw new Error('unexpected compiler mode')
         writeFileSync(args[args.indexOf('-o') + 1], 'synthetic binary', { mode: 0o755 })
+        writeFileSync(${JSON.stringify(path.join(h.root, 'compiler.json'))}, JSON.stringify(args.slice(0, args.indexOf('-o'))))
         return { status: 0, stdout: '', stderr: '' }
       }
       if (String(file).includes('.app/') || ['/usr/bin/open', '/usr/bin/osascript'].includes(file)) throw new Error('unexpected app action')
@@ -12259,13 +12482,17 @@ test('synthetic menubar installation reports the package version without invokin
   `
   const app = path.join(h.paths.state, 'Claude Transplant.app/Contents')
   const binary = path.join(app, 'MacOS/Claude Transplant'), hash = path.join(app, 'Resources/build.sha256')
-  for (const mode of ['build', 'reuse', 'missing', 'changed', 'corrupt', 'closed pipe']) {
+  const source = await readFile(path.join(here, 'menubar.swift'), 'utf8'), digest = value => createHash('sha256').update(value).digest('hex')
+  const buildKey = flags => [digest(JSON.stringify([source, flags])), process.arch, digest('synthetic binary')].join(':')
+  for (const mode of ['build', 'reuse', 'missing', 'changed', 'flags', 'legacy', 'corrupt', 'closed pipe']) {
     if (mode === 'reuse') {
       await writeFile(path.join(app, 'Info.plist'), 'old version')
       await writeFile(path.join(app, 'Resources/transplant.js'), 'old engine')
     }
     if (mode === 'missing') await unlink(binary)
     if (mode === 'changed') await writeFile(hash, 'stale')
+    if (mode === 'flags') await writeFile(hash, buildKey(['-O', '-parse-as-library']))
+    if (mode === 'legacy') await writeFile(hash, [digest(source), process.arch, digest('synthetic binary')].join(':'))
     if (mode === 'corrupt') await writeFile(binary, 'corrupt binary')
     const result = await cli(h.root, ['menubar'], setup + (mode === 'closed pipe' ? `
       process.stdout._write = (_chunk, _encoding, callback) => callback(Object.assign(new Error('synthetic closed stdout'), { code: 'EPIPE' }))
@@ -12277,6 +12504,7 @@ test('synthetic menubar installation reports the package version without invokin
       assert.match(result.stdout, /Installing menu bar app[\s\S]*menubar installed/)
     }
     assert.equal(await readFile(binary, 'utf8'), 'synthetic binary')
+    assert.equal(await readFile(hash, 'utf8'), buildKey(JSON.parse(await readFile(path.join(h.root, 'compiler.json')))))
     assert.ok((await readFile(path.join(app, 'Info.plist'), 'utf8')).includes(JSON.parse(await readFile(path.join(here, 'package.json'))).version))
     const script = path.join(h.paths.state, 'Claude Transplant.app/Contents/Resources/transplant.js')
     const { stdout } = await promisify(execFile)(process.execPath, [script, '--version'], { env: { ...process.env, HOME: h.root } })

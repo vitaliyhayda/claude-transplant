@@ -17,7 +17,7 @@ struct Account: Decodable, Identifiable {
     var identityState: String? = nil
     var pendingAction: String? = nil
     var pendingWaiting: [HeldRecord]? = nil
-    var phoneTitleKey: String? = nil
+    var phoneTitleKeys: [String]? = nil
     var receiptMoved: Int? = nil
     var receiptDestination: String? = nil
     var receipt: String? = nil
@@ -341,7 +341,7 @@ final class Model: ObservableObject {
     @Published var symbol = "arrow.left.arrow.right"
     @Published var running = false
     @Published private(set) var sweeping = false
-    private var phoneCheck: (key: String, next: Date)?
+    private var phoneChecks: [String: (attempts: Int, next: Date)] = [:]
     @Published private var phoneNotice: String?
     @Published private(set) var sourceActivity: Event?
     private var queued: (() -> Void)?
@@ -743,14 +743,15 @@ final class Model: ObservableObject {
         recoveryBlocked = false
     }
 
-    private func checkPhoneNames() {
-        guard canMutate, !sweeping, let key = accounts.first(where: { $0.active == true })?.phoneTitleKey,
-              phoneCheck?.key != key || (phoneCheck?.next ?? .distantPast) <= Date() else { return }
+    private func checkPhoneNames(now: Date = Date()) {
+        guard canMutate, !sweeping, let key = accounts.first(where: { $0.active == true })?.phoneTitleKeys?.first(where: {
+            (phoneChecks[$0]?.attempts ?? 0) < 3 && (phoneChecks[$0]?.next ?? .distantPast) <= now
+        }) else { return }
         struct Reply: Decodable { let key: String?; let restored: Int }
-        phoneCheck = (key, Date().addingTimeInterval(300))
+        phoneChecks[key] = ((phoneChecks[key]?.attempts ?? 0) + 1, now.addingTimeInterval(300))
         sweeping = true
         var result: Reply?
-        run(["phone-names", "--json"], line: { line in
+        run(["phone-names", "--automatic", key, "--json"], line: { line in
             result = try? JSONDecoder().decode(Reply.self, from: Data(line.utf8))
         }) { [weak self] status, _ in
             guard let self else { return }
@@ -786,7 +787,7 @@ final class Model: ObservableObject {
             } else if pendingAccounts.isEmpty && symbol == "clock.arrow.circlepath" { symbol = "arrow.left.arrow.right" }
             let identity = list.filter { $0.active == true }.map(\.id).joined(separator: ",")
             let changed = identity != activeIdentity
-            if changed { phoneNotice = nil; phoneCheck = nil }
+            if changed { phoneNotice = nil }
             activeIdentity = identity
             if !snapshot && (changed || panelOpen || !pendingAccounts.isEmpty) { sweep() }
             else if !snapshot { checkPhoneNames() }
