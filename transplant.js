@@ -27,6 +27,7 @@ const PARENT_MISSING = 'parent Desktop record is absent from the target and move
 const TASK_FAMILY_BLOCKED = 'scheduled task family blocked by'
 const desktopExecutable = (file) => typeof file === 'string' && file.endsWith('/Claude.app/Contents/MacOS/Claude')
 const SHUTDOWN_WAIT = 30_000
+const SIDECARS_CHANGED = 'sidecars changed while reading'
 const REOPEN_RESERVE = 8_000
 const STALL_WAIT = 60_000
 const localActivity = new AsyncLocalStorage()
@@ -54,6 +55,7 @@ const HELP = `claude-transplant   move Claude Code history between accounts
   claude-transplant finish      recover interrupted transfers, finish held records or active-source cloud work
   claude-transplant keep-local  cancel held work and cloud checks, keep completed moves
   claude-transplant accounts    list accounts, may read identity and memberships from claude.ai
+  claude-transplant phone-names restore generated Remote Control names after a move, --dry-run previews the count
   claude-transplant restart     plan an explicit Desktop restart
   claude-transplant sweep       verify placed metadata and retry the active pending source
   claude-transplant menubar     install the menubar app, --snapshot <png>, --remove uninstalls
@@ -283,11 +285,12 @@ export function parseProcesses(processes, commands, app = '/Applications/Claude.
 }
 
 const processTable = (app, retry = true) => {
-  const options = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }
+  const options = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: retry ? 2000 : 10000, env: { ...process.env, LC_ALL: 'C' } }
   const processes = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,comm='], options)
   const commands = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,command='], options)
-  if (retry && [processes, commands].some(result => ['ETIMEDOUT', 'EINTR'].includes(result.error?.code))) return processTable(app, false)
-  if ([processes, commands].some((result) => result.error || result.status !== 0)) throw new Error('cannot inspect running workers')
+  const failed = [processes, commands].find(result => result.error || result.status !== 0)
+  if (retry && ['ETIMEDOUT', 'EINTR', 'EAGAIN'].includes(failed?.error?.code)) return processTable(app, false)
+  if (failed) throw new Error(`cannot inspect running workers (ps ${failed === processes ? 'comm' : 'command'}, ${failed.error?.code ?? failed.signal ?? failed.status})`)
   const directory = path.join(os.homedir(), '.claude/sessions')
   let registrations = []
   try {
@@ -348,6 +351,7 @@ export async function restartPlan(inv, paths, table = processTable(paths.claudeA
   const target = inv && all.find((account) => sameAccount(account, inv.toAccount))
   const released = target ? localPlan([...inv.move, ...inv.blocked].map(release), target).move : []
   const candidates = inv ? [
+    ...inv.rejected.filter(row => !row.target && row.error === SIDECARS_CHANGED && validDesktopRecord(row)).map(row => ({ row, source: row })),
     ...released.filter((row) => inv.blocked.some((source) => source.file === row.file)).map((row) => ({ row, source: row })),
     ...inv.there.flatMap((source) => {
       const target = inv.targets.find((row) => row.id === source.cloudTargetId)
@@ -622,7 +626,7 @@ async function tree(root, canonicalRoot) {
       else if (e.isFile() || e.isSymbolicLink()) out.push(p)
       else throw new Error(`unsupported entry ${p}`)
     }
-    if (statIdentity(await lstat(dir, { bigint: true })) !== statIdentity(before) || await realpath(dir) !== path.resolve(dir)) throw new Error('sidecars changed while reading')
+    if (statIdentity(await lstat(dir, { bigint: true })) !== statIdentity(before) || await realpath(dir) !== path.resolve(dir)) throw new Error(SIDECARS_CHANGED)
   }
   const detail = await lstat(canonicalRoot).catch(error => { if (error.code === 'ENOENT') return null; throw error })
   if (detail) await walk(canonicalRoot)
@@ -640,7 +644,7 @@ async function treeFingerprint(root) {
     const identity = statIdentity(detail)
     signatures.set(file, identity)
     const fingerprint = detail.isSymbolicLink() ? `link:${identity}:${sha(await readlink(file, { encoding: 'buffer' }))}` : identity
-    if (statIdentity(await lstat(file, { bigint: true })) !== identity) throw new Error('sidecars changed while reading')
+    if (statIdentity(await lstat(file, { bigint: true })) !== identity) throw new Error(SIDECARS_CHANGED)
     return { rel: path.relative(canonicalRoot, file), fingerprint }
   }))
   if (await mappedPath(root) !== canonicalRoot) throw new Error('sidecar root mapping changed while reading')
@@ -655,7 +659,7 @@ async function manifest(root, cache = null) {
   const rows = prior?.rows ?? []
   if (!prior) for (const file of files) {
     const detail = await lstat(file, { bigint: true })
-    if (statIdentity(detail) !== before.signatures.get(file)) throw new Error('sidecars changed while reading')
+    if (statIdentity(detail) !== before.signatures.get(file)) throw new Error(SIDECARS_CHANGED)
     const rel = path.relative(before.canonicalRoot, file)
     if (detail.isSymbolicLink()) {
       const data = await readlink(file, { encoding: 'buffer' })
@@ -665,7 +669,7 @@ async function manifest(root, cache = null) {
       rows.push({ rel, bytes: data.length, sha: sha(data) })
     }
   }
-  if (!sameTree(before, await treeFingerprint(root))) throw new Error('sidecars changed while reading')
+  if (!sameTree(before, await treeFingerprint(root))) throw new Error(SIDECARS_CHANGED)
   if (cache && !prior) cacheStore(cache, 'manifests', root, signature, { rows })
   return manifestOf(rows, before.fingerprint, before.canonicalRoot)
 }
@@ -695,6 +699,7 @@ async function openAnalysisCache(paths, writable) {
     file,
     writable,
     data: valid ? stored : emptyCache(),
+    dirty: !valid,
     used: { histories: new Set(), manifests: new Set(), remote: new Set() },
     fingerprints: new Map(),
     stats: { historyHits: 0, historyMisses: 0, manifestHits: 0, manifestMisses: 0, remoteHits: 0, remoteMisses: 0 }
@@ -728,11 +733,12 @@ function cacheLookup(cache, bucket, key, signature) {
 
 function cacheStore(cache, bucket, key, signature, value) {
   cache.used[bucket].add(key)
+  cache.dirty = true
   cache.data[bucket][key] = { signature, value }
 }
 
 async function saveAnalysisCache(cache) {
-  if (!cache.writable) return
+  if (!cache.writable || !cache.dirty && Object.keys(cacheNames).every(bucket => Object.keys(cache.data[bucket]).every(key => cache.used[bucket].has(key)))) return
   const kept = (bucket) => Object.fromEntries([...cache.used[bucket]].flatMap((key) => cache.data[bucket][key] ? [[key, cache.data[bucket][key]]] : []))
   await mkdir(path.dirname(cache.file), { recursive: true })
   await saveJson(cache.file, {
@@ -1285,6 +1291,7 @@ export async function cloudClient(paths, expected = null, io = {}) {
     },
     eventRows,
     session,
+    rename: (id, title) => request(`/v1/code/sessions/${wireRemoteId(id)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) }),
     archive: (id) => request(`/v1/code/sessions/${wireRemoteId(id)}/archive`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
     unarchive: (id) => request(`/v1/code/sessions/${wireRemoteId(id)}/unarchive`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
   }
@@ -1419,12 +1426,13 @@ export function transcriptRecords(consume, reject = () => {}, check = () => {}) 
   }
 }
 
-export async function scan(file) {
+export async function scan(file, entries = null) {
   const raw = await readFile(file, 'utf8')
   const ids = []
   const forked = new Map()
   let invalid = 0
   const records = transcriptRecords(e => {
+    if (entries && e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
     if (!message(e)) return
     ids.push(e.uuid)
     if (typeof e.forkedFrom?.messageUuid === 'string') forked.set(e.uuid, e.forkedFrom)
@@ -1434,16 +1442,11 @@ export async function scan(file) {
   return { file, sha: sha(raw), ids, forked, invalid }
 }
 
-async function load(file) {
-  const raw = await readFile(file, 'utf8')
+async function load(file, scans = null) {
   const entries = []
-  let invalid = 0
-  const records = transcriptRecords(e => {
-    if (e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
-  }, () => { invalid++ })
-  for (const line of raw.split('\n')) { productive(); records.write(line) }
-  records.end()
-  return { sha: sha(raw), entries, invalid }
+  const result = await scan(file, entries)
+  scans?.set(file, result)
+  return { sha: result.sha, entries, invalid: result.invalid }
 }
 
 const without = (entry, keys) => {
@@ -1980,7 +1983,16 @@ async function supplementalCoverage(events, row, budget, inputs = null) {
   return { matchMode: 'artifacts', artifactCounts: counts, artifactSignature: sha(stable(events)) }
 }
 
-async function priorHistory(cache, key) {
+async function sameTranscriptBytes(transcript, before, current, contentSha) {
+  if (!before || !current || !contentSha) return false
+  const [dev, ino, size] = before.split(':')
+  if (!current.startsWith(`${dev}:${ino}:${size}:`)) return false
+  const plan = { transcript, canonical: await mappedPath(transcript), dev, ino }
+  const state = await bridgeFile(plan, false, handle => bridgeRead(plan, handle, false))
+  return state.fingerprint === current && state.sha === contentSha
+}
+
+async function priorHistory(cache, key, transcript) {
   cache.used.histories.add(key)
   const item = cache.data.histories[key]
   const dependencies = item?.value?.dependencies
@@ -1988,11 +2000,19 @@ async function priorHistory(cache, key) {
   if (Array.isArray(dependencies) && encoded && Array.isArray(encoded.events) && Array.isArray(encoded.bridgeOwners) && typeof encoded.contentSha === 'string') {
     try {
       const current = await Promise.all(dependencies.map(async ([file]) => [file, await fingerprint(file, cache)]))
-      if (sha(stable(current)) === item.signature) {
-        cache.stats.historyHits++
-        const events = new Map(encoded.events)
-        return { ...encoded, bridgeOwners: uniqueBridgeOwners(encoded.bridgeOwners), events, roots: new Set(events.keys()) }
+      const signature = sha(stable(current))
+      if (signature !== item.signature) {
+        const changed = dependencies.filter(([, prior], i) => prior !== current[i][1])
+        if (changed.length !== 1 || changed[0][0] !== transcript || sha(stable(dependencies)) !== item.signature ||
+            !await sameTranscriptBytes(transcript, changed[0][1], cache.fingerprints.get(transcript), encoded.contentSha)) {
+          cache.stats.historyMisses++
+          return null
+        }
+        cacheStore(cache, 'histories', key, signature, { dependencies: current, result: encoded })
       }
+      const events = new Map(encoded.events)
+      cache.stats.historyHits++
+      return { ...encoded, bridgeOwners: uniqueBridgeOwners(encoded.bridgeOwners), events, roots: new Set(events.keys()) }
     } catch {}
   }
   cache.stats.historyMisses++
@@ -2002,14 +2022,15 @@ async function priorHistory(cache, key) {
 async function history(id, transcript, ctx, cwd = '') {
   const cacheKey = ctx.cache ? sha(stable({ version: CACHE_VERSION, semanticVersion: SEMANTIC_VERSION, id, transcript, cwd })) : null
   if (ctx.cache) {
-    const prior = await priorHistory(ctx.cache, cacheKey)
+    const prior = await priorHistory(ctx.cache, cacheKey, transcript)
     if (prior) return prior
   }
+  await fingerprint(transcript, ctx.cache)
+  const data = await load(transcript, ctx.scans)
   const lineage = await origins(id, ctx, cwd)
   const dependencyRows = ctx.cache
     ? await Promise.all([...lineage.dependencies].sort().map(async (file) => [file, await fingerprint(file, ctx.cache)]))
     : []
-  const data = await load(transcript)
   const normalized = normalize(data.entries)
   const origin = lineage.origin
   const events = new Map(), seen = new Set()
@@ -2075,6 +2096,9 @@ const validDesktopRecord = (row) => {
   return LOCAL_RECORD.test(record.sessionId ?? '') && typeof file === 'string' && path.basename(file) === `${record.sessionId}.json`
 }
 
+const remoteBridge = session => session?.environment_kind === 'bridge' && Array.isArray(session.tags) &&
+  session.tags.some(tag => REMOTE_TAGS.has(tag)) && REMOTE_OPEN.has(session.status)
+
 async function cloudInventory(cloud, from, targets, move, cache, report, cutoff = null, liveSources = [], sessionIds = null, excludedIds = new Set(), options = {}) {
   if (!cloud) return { checked: false, matches: [], blocked: [], waiting: [], later: [], client: null }
   const account = from.find((candidate) => sameAccount(candidate, cloud))
@@ -2120,9 +2144,7 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
   const eligibleSessions = listed.filter((session) =>
     !excludedIds.has(remoteId(session?.id)) &&
     (!sessionIds || sessionIds.has(remoteId(session?.id))) &&
-    session?.environment_kind === 'bridge' &&
-    Array.isArray(session.tags) && session.tags.some((tag) => REMOTE_TAGS.has(tag)) &&
-    REMOTE_OPEN.has(session.status)
+    remoteBridge(session)
   ).filter((session) => {
     if (cutoffTime === null) return true
     const createdAt = milliseconds(session.created_at)
@@ -2318,14 +2340,14 @@ async function retainedHistories(target, ctx, options, owners, enabled) {
       const canonicalTranscript = await mappedPath(transcript)
       const before = await artifactStat(canonicalTranscript)
       const detail = await history(id, transcript, ctx, desktopRecordOf(target).cwd)
-      if (!detail.comparable || (await artifactStat(canonicalTranscript)).signature !== before.signature || sha(await readRegular(canonicalTranscript, before.signature)) !== detail.contentSha || await mappedPath(transcript) !== canonicalTranscript) continue
+      if (!detail.comparable) continue
       const native = [...Map.groupBy(detail.bridgeOwners, owner => owner.id).values()].flatMap(copies => {
         const owner = copies[0]
         return copies.length === 1 && owner.id && owner.sessionId === id && owners.some(source => sameAccount(owner, source)) ? [owner] : []
       })
       const bindings = [...native, ...(options.cloudBridgeIds?.get(id) ?? []).map(remoteId).filter(Boolean).map(id => ({ id, account: options.cloud?.account, org: options.cloud?.org }))]
       const bridgeIds = [...new Set(bindings.map(owner => owner.id))]
-      if (!bridgeIds.length) continue
+      if (!bridgeIds.length || (await artifactStat(canonicalTranscript)).signature !== before.signature || sha(await readRegular(canonicalTranscript, before.signature)) !== detail.contentSha || await mappedPath(transcript) !== canonicalTranscript) continue
       target.bridgeIds = [...new Set([...(target.bridgeIds ?? []), ...bridgeIds])]
       ;(target.retainedHistories ??= []).push({ transcript, canonicalTranscript, fingerprint: before.signature, contentSha: detail.contentSha, conversation: detail.conversation, bindings })
     } catch {}
@@ -2561,7 +2583,9 @@ async function bridgeRead(plan, handle, parse = true, onRead) {
   if (!Number.isSafeInteger(size)) throw bridgeError('transcript size is unsupported')
   const memory = operationMemory()
   const hash = createHash('sha256'), prefix = createHash('sha256'), tail = []
-  const buffer = Buffer.alloc(64 * 1024), limit = Buffer.byteLength(plan.bytes ?? '')
+  const chunkSize = Math.min(size, 1024 * 1024)
+  memory.check(chunkSize)
+  const buffer = Buffer.alloc(chunkSize), limit = Buffer.byteLength(plan.bytes ?? '')
   let parts = [], length = 0, last = null, prefixLast = null, invalid = false, newline = false
   const records = transcriptRecords((entry, end) => {
     if (entry?.type === 'bridge-session' && entry.sessionId === plan.sessionId) {
@@ -2588,8 +2612,13 @@ async function bridgeRead(plan, handle, parse = true, onRead) {
     if (parse) {
       let start = 0
       for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
-        parts.push(Buffer.from(chunk.subarray(start, end))); length += end - start
-        consume(at + end)
+        if (!parts.length) {
+          memory.check((end - start) * 4)
+          records.write(chunk.toString('utf8', start, end), at + end)
+        } else {
+          parts.push(chunk.subarray(start, end)); length += end - start
+          consume(at + end)
+        }
         start = end + 1
       }
       if (start < bytesRead) { parts.push(Buffer.from(chunk.subarray(start))); length += bytesRead - start }
@@ -2618,7 +2647,14 @@ async function bridgeSource(s, to, guard) {
   const recordIds = [...new Set(records.map(record => record.sessionId))].sort()
   const base = { transcript: s.transcript, canonical, sessionId: s.id, recordIds, dev: String(detail.dev), ino: String(detail.ino) }
   return bridgeFile(base, false, async handle => {
-    const state = await bridgeRead(base, handle, s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha, guard.onRead)
+    let parse = s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha
+    if (parse) {
+      const clear = Buffer.from(`\n${jsonText(bridgeClear(s.id), 0)}`)
+      const tail = Buffer.alloc(clear.length)
+      const offset = Number(detail.size) - tail.length
+      if (offset >= 0 && (await handle.read(tail, 0, tail.length, offset)).bytesRead === tail.length && tail.equals(clear)) parse = false
+    }
+    const state = await bridgeRead(base, handle, parse, guard.onRead)
     if (state.fingerprint !== s.transcriptFingerprint || s.contentSha && state.sha !== s.contentSha) throw new Error('source changed since inventory')
     const pointer = state.last?.bridgeSessionId ?? state.last?.bridge_session_id
     const destinationOwned = state.last?.ownerAccountUuid === to.account && state.last?.ownerOrganizationUuid === to.org
@@ -3023,7 +3059,7 @@ async function snapshotPlan(item) {
   return plan
 }
 
-async function verify(rows, report = () => {}, check = () => {}) {
+async function verify(rows, moved, report = () => {}, check = () => {}) {
   const bad = { transcript: 0, sidecars: 0, desktop: 0 }
   const problems = []
   const flag = (key, r) => { bad[key]++; problems.push({ id: r.targetId, title: r.title, check: key }) }
@@ -3033,7 +3069,12 @@ async function verify(rows, report = () => {}, check = () => {}) {
     try {
       const targetDir = r.targetDir ?? path.join(path.dirname(r.targetTranscript), r.targetId)
       const currentFingerprint = await fingerprint(r.targetTranscript).catch(() => null)
-      if (!currentFingerprint || currentFingerprint !== r.transcriptFingerprint) flag('transcript', r)
+      if (!currentFingerprint || currentFingerprint !== r.transcriptFingerprint) {
+        const source = moved.find(row => row.file && row.transcript === r.targetTranscript && row.record.sessionId === r.targetRecordId)
+        if (!r.bridgeAppend && await sameTranscriptBytes(r.targetTranscript, r.transcriptFingerprint, currentFingerprint, source?.contentSha).catch(() => false)) {
+          r.transcriptFingerprint = currentFingerprint
+        } else flag('transcript', r)
+      }
       if (!sameTree(r.sidecars, await treeFingerprint(targetDir).catch(() => null))) flag('sidecars', r)
       const raw = await readFile(r.record, 'utf8').catch(() => null)
       if (!raw || sha(raw) !== r.recordSha) flag('desktop', r)
@@ -4313,7 +4354,7 @@ async function transfer(inv, to, paths, report, context = {}) {
     unit.held = unitHeld ?? existing.receipt.held.filter(row => !row.sources.some(source => files.includes(source.file)))
     try {
       context.check?.(true)
-      const next = await transferRecords(unit, to, paths, unitReporter, { ...context, existing, taskFamily: family })
+      const next = await transferRecords(unit, to, paths, unitReporter, { ...context, existing, taskFamily: family, cloudMove: inv.cloudRequested })
       if (!last) failed.push(...next?.unwound ?? [])
       return next?.deferred || next?.file || !result?.file ? next : result
     } catch (error) {
@@ -4425,7 +4466,8 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   const held = inv.held ?? []
   const heldFiles = new Set(held.flatMap(row => row.sources.map(source => source.file)))
   const unheldFailures = row => {
-    if (row.cloudAccount || !row.sources?.length || ![WORKER_OWNS, PARENT_MISSING, SCHEDULER_OWNS].includes(row.error)) return [row]
+    const pendingScan = !context.restart && row.error === SIDECARS_CHANGED
+    if (row.cloudAccount || !row.sources?.length || !pendingScan && ![WORKER_OWNS, PARENT_MISSING, SCHEDULER_OWNS].includes(row.error)) return [row]
     const sources = row.sources.filter(source => !heldFiles.has(source.file))
     return sources.length ? [{ ...row, sources }] : []
   }
@@ -4433,6 +4475,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   const receipt = context.existing?.receipt ?? {
     at,
     writer: VERSION,
+    ...(context.cloudMove ? { phoneNames: { since: started, checked: [] } } : {}),
     startedAt,
     from: inv.from,
     to: to.label,
@@ -4542,7 +4585,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   } finally { await journal?.close() }
   await journal?.compact()
   context.check?.(true)
-  const { ok, lines, problems } = await verify(receipt.sessions.slice(previousCount), report, context.check)
+  const { ok, lines, problems } = await verify(receipt.sessions.slice(previousCount), inv.move, report, context.check)
   const priorProblems = context.existing ? receipt.appendCheckpoint.verification?.problems ?? [] : []
   receipt.verification = { ok: ok && receipt.appendCheckpoint?.verification?.ok !== false && !priorProblems.length, problems: [...priorProblems, ...problems] }
   await save()
@@ -5036,6 +5079,97 @@ export async function finishWorkflow(paths, options = {}) {
   return result
 }
 
+const machineTitle = title => {
+  if (typeof title !== 'string') return false
+  if (/^[a-z][a-z0-9_-]* on (?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$/i.test(title)) return true
+  const host = os.hostname().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const prefix = /^([a-z0-9-]+)-[a-z]+-[a-z]+$/.exec(title)?.[1]
+  return Boolean(prefix && (prefix === host || prefix === 'mac-lan'))
+}
+
+function phoneLinks(receipt, account) {
+  if (!receipt || !account?.active || account.identityState !== 'known' || account.stray || account.unreadable.length || !sameAccount(receipt.toAccount, account) ||
+      !receipt.verification?.ok || receipt.verification.problems?.length || needsRecovery(receipt) || receipt.localRecovery?.blocked ||
+      receipt.held?.length || stoppedWithWork(receipt) || !Number.isSafeInteger(receipt.phoneNames?.since) ||
+      receipt.phoneNames.since < milliseconds(receipt.startedAt) || !Array.isArray(receipt.phoneNames.checked)) return []
+  const owners = new Map(), links = []
+  for (const session of account.sessions) {
+    const ids = session.record.bridgeSessionIds
+    if (ids != null && !Array.isArray(ids)) return []
+    for (const id of new Set((ids ?? []).map(remoteId).filter(Boolean))) owners.set(id, owners.has(id) ? null : session)
+  }
+  const moved = new Map(receipt.sessions.map(row => [row.targetRecordId, row]))
+  const previous = new Set([...(receipt.cloudLinks ?? []).flatMap(row => row.bridgeIds).map(remoteId), ...receipt.phoneNames.checked])
+  for (const [id, session] of owners) {
+    if (!session || previous.has(id)) continue
+    const { record, file } = session, row = moved.get(record.sessionId)
+    const title = record.title
+    if (row?.strategy !== 'rehome' || row.record !== file || row.targetId !== session.id || !session.id || !validDesktopRecord(session) ||
+        row.recordSnapshot?.sessionId !== record.sessionId || row.recordSnapshot.cliSessionId !== session.id || row.recordSnapshot.title !== title ||
+        record.isArchived !== false || record.titleRenamedRemotely || record.bridgeSessionIds.length !== 1 ||
+        typeof title !== 'string' || !title.trim() || title === 'Untitled' || machineTitle(title) || /[\p{Cc}\u2028\u2029]/u.test(title)) continue
+    links.push({ id, file, title, sessionId: record.sessionId, cliSessionId: session.id })
+  }
+  return links
+}
+
+const phoneKey = (receipt, links) => links.length ? sha(stable([receipt.at, links])) : null
+
+export function restorePhoneNames(paths, options = {}) {
+  return locked(paths, async () => {
+    const { receipt, file } = await latestReceipt(paths) ?? {}
+    const destination = async () => (await accounts(paths, options.processes)).find(row => row.active)
+    const active = await destination()
+    const links = phoneLinks(receipt, active).filter(link => !options.automatic || phoneKey(receipt, [link]) === options.automatic)
+    const result = { key: phoneKey(receipt, links), eligible: 0, restored: 0 }
+    if (!links.length) return result
+    const cloud = options.cloud ?? await cloudClient(paths, active)
+    if (!sameAccount(active, cloud)) throw new Error('Remote Control account changed')
+    const listed = await cloud.list()
+    const eligible = remote => remoteBridge(remote) && typeof remote.title === 'string' &&
+      milliseconds(remote.created_at) >= receipt.phoneNames.since
+    const generated = remote => remote.title_generated !== false && (remote.title_generated === true || machineTitle(remote.title))
+    const sameRemote = (current, before) => eligible(current) && remoteId(current.id) === remoteId(before.id) && current.created_at === before.created_at
+    const checked = []
+    for (const link of options.automatic ? links.slice(0, 1) : links) {
+      const matches = listed.filter(row => remoteId(row?.id) === link.id)
+      if (matches.length !== 1 || !eligible(matches[0])) continue
+      const before = matches[0]
+      const settled = remote => {
+        if (remote.title !== link.title && generated(remote)) return false
+        checked.push(link.id)
+        return true
+      }
+      if (settled(before)) continue
+      const current = await cloud.session(link.id)
+      if (!sameRemote(current, before) || settled(current) || current.title !== before.title) continue
+      const { signature } = await artifactStat(await mappedPath(link.file))
+      const final = await cloud.session(link.id)
+      if (!sameRemote(final, current) || settled(final) || final.title !== current.title) continue
+      if (!phoneLinks(receipt, await destination()).some(row => stable(row) === stable(link))) continue
+      if (!sameAccount(active, await signedIn(paths, options.processes))) throw new Error('Claude account switched during phone name check')
+      const record = JSON.parse(await readRegular(link.file, signature))
+      if (record.sessionId !== link.sessionId || record.cliSessionId !== link.cliSessionId || record.title !== link.title ||
+          record.isArchived !== false || record.titleRenamedRemotely || record.bridgeSessionIds?.length !== 1 || remoteId(record.bridgeSessionIds[0]) !== link.id) continue
+      result.eligible++
+      if (options.dry) continue
+      receipt.phoneNames.checked.push(link.id)
+      receipt.phoneNames.attempted ??= []
+      receipt.phoneNames.attempted.push({ id: link.id, previousTitle: final.title })
+      await saveJson(file, receipt, 2, true)
+      await cloud.rename(link.id, link.title)
+      const after = await cloud.session(link.id)
+      if (remoteId(after.id) !== link.id || after.title !== link.title) throw new Error('Remote Control did not confirm the new title')
+      result.restored++
+    }
+    if (checked.length && !options.dry) {
+      receipt.phoneNames.checked.push(...checked)
+      await saveJson(file, receipt)
+    }
+    return result
+  })
+}
+
 const observedRecord = (record) => Object.fromEntries(DURABLE_RECORD_KEYS.map((key) => [key, record?.[key]]))
 
 async function inspectPlaced(paths) {
@@ -5272,8 +5406,9 @@ const plist = (dict) => {
   ].join('\n')
 }
 
+const menubarSwiftFlags = ['-Onone', '-parse-as-library']
 const compileMenubar = (source, binary) => {
-  const build = spawnSync('swiftc', ['-O', '-parse-as-library', '-o', binary, source], { encoding: 'utf8' })
+  const build = spawnSync('swiftc', [...menubarSwiftFlags, '-o', binary, source], { encoding: 'utf8' })
   if (build.error) throw new Error('swiftc not found, run xcode-select --install')
   if (build.status !== 0) throw new Error(`swiftc failed\n${build.stderr.trim()}`)
 }
@@ -5308,46 +5443,53 @@ async function menubar(paths, remove, snapshot) {
     }
     return `snapshot written | ${output}`
   }
-  const key = sha((await readFile(source, 'utf8')) + VERSION)
+  const key = sha(stable([await readFile(source, 'utf8'), menubarSwiftFlags]))
+  const buildKey = async file => [key, process.arch, sha(await readRegular(file))].join(':')
   const built = path.join(app, 'Contents/Resources/build.sha256')
-  if ((await readFile(built, 'utf8').catch(() => '')) !== key) {
-    const fresh = `${app}.building`
-    await rm(fresh, { recursive: true, force: true })
-    await mkdir(path.join(fresh, 'Contents/MacOS'), { recursive: true })
-    await mkdir(path.join(fresh, 'Contents/Resources'), { recursive: true })
-    const info = {
-      CFBundleIdentifier: LABEL,
-      CFBundleName: 'Claude Transplant',
-      CFBundleExecutable: 'Claude Transplant',
-      CFBundlePackageType: 'APPL',
-      CFBundleShortVersionString: VERSION,
-      LSMinimumSystemVersion: '13.0',
-      LSUIElement: true,
-      NSHighResolutionCapable: true
-    }
-    await writeFile(path.join(fresh, 'Contents/Info.plist'), plist(info))
-    compileMenubar(source, path.join(fresh, 'Contents/MacOS/Claude Transplant'))
-    await writeFile(path.join(fresh, 'Contents/Resources/build.sha256'), key)
-    stop()
-    await rm(app, { recursive: true, force: true })
-    await rename(fresh, app)
-  }
+  const fresh = `${app}.building`
+  const target = path.join(fresh, 'Contents/MacOS/Claude Transplant')
+  const resources = path.join(fresh, 'Contents/Resources')
   const script = path.join(app, 'Contents/Resources/transplant.js')
-  await copyFile(path.join(HERE, 'transplant.js'), script)
-  await writeFile(path.join(app, 'Contents/Resources/package.json'), jsonText({ type: 'module', version: VERSION }))
   const config = jsonText({ node: process.execPath, script, nodeArgs: [`--max-old-space-size=${menubarHeapMiB()}`] })
+  await rm(fresh, { recursive: true, force: true })
+  await mkdir(path.dirname(target), { recursive: true })
+  await mkdir(resources, { recursive: true })
+  const info = {
+    CFBundleIdentifier: LABEL,
+    CFBundleName: 'Claude Transplant',
+    CFBundleExecutable: 'Claude Transplant',
+    CFBundlePackageType: 'APPL',
+    CFBundleShortVersionString: VERSION,
+    LSMinimumSystemVersion: '13.0',
+    LSUIElement: true,
+    NSHighResolutionCapable: true
+  }
+  const prior = await lstat(binary).catch(() => null)
+  if (prior?.isFile() && prior.size && (prior.mode & 0o111) && (await readFile(built, 'utf8').catch(() => '')) === await buildKey(binary)) {
+    await copyFile(binary, target)
+  } else {
+    process.stdout.write('Building menu bar app\n')
+    compileMenubar(source, target)
+  }
+  await writeFile(path.join(fresh, 'Contents/Info.plist'), plist(info))
+  await writeFile(path.join(resources, 'build.sha256'), await buildKey(target))
+  await copyFile(path.join(HERE, 'transplant.js'), path.join(resources, 'transplant.js'))
+  await writeFile(path.join(resources, 'package.json'), jsonText({ type: 'module', version: VERSION }))
+  await writeFile(path.join(resources, 'menubar.json'), config)
   await writeFile(path.join(paths.state, 'menubar.json'), config)
-  await writeFile(path.join(app, 'Contents/Resources/menubar.json'), config)
+  process.stdout.write('Installing menu bar app\n')
   stop()
+  await rm(app, { recursive: true, force: true })
+  await rename(fresh, app)
   await mkdir(path.dirname(agent), { recursive: true })
-  await writeFile(agent, plist({ Label: LABEL, ProgramArguments: [binary], RunAtLoad: true }))
+  await writeFile(agent, plist({ Label: LABEL, ProgramArguments: [binary], ProcessType: 'Interactive', RunAtLoad: true }))
   const load = spawnSync('launchctl', ['bootstrap', domain, agent], { encoding: 'utf8' })
   if (load.status !== 0) throw new Error(`launchctl failed: ${(load.stderr || '').trim()}`)
   return `menubar installed | starts at login | ${app}`
 }
 
 function parse(argv) {
-  const args = { from: [], to: null, cmd: null, dry: false, cloud: false, json: false, help: false, version: false, remove: false, snapshot: null, restartApproved: null, moveOnly: false, leaveChecks: [] }
+  const args = { from: [], to: null, cmd: null, dry: false, cloud: false, json: false, help: false, version: false, remove: false, snapshot: null, restartApproved: null, moveOnly: false, leaveChecks: [], automatic: null }
   const value = (i) => { if (argv[i] === undefined || argv[i].startsWith('-')) throw new Error(`${argv[i - 1]} needs a value`); return argv[i] }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -5358,6 +5500,7 @@ function parse(argv) {
     else if (a === '--move-only') args.moveOnly = true
     else if (a === '--restart-approved') args.restartApproved = value(++i)
     else if (a === '--leave-check') args.leaveChecks.push(value(++i))
+    else if (a === '--automatic') args.automatic = value(++i)
     else if (a === '--json') args.json = true
     else if (a === '--remove') args.remove = true
     else if (a === '--snapshot') args.snapshot = value(++i)
@@ -5369,6 +5512,8 @@ function parse(argv) {
   if ((args.from.length > 0) !== Boolean(args.to)) throw new Error('--from and --to go together')
   if ((args.help || args.version) && argv.length > 1) throw new Error(`${args.help ? '--help' : '--version'} goes alone`)
   const incompatible = args.from.length || args.to || args.dry || args.cloud || args.remove || args.snapshot
+  if (args.cmd === 'phone-names' && (args.from.length || args.to || args.cloud || args.remove || args.snapshot || args.restartApproved || args.moveOnly)) throw new Error('phone-names accepts only --dry-run and --json')
+  if (args.automatic != null && (args.cmd !== 'phone-names' || args.dry || !/^[a-f0-9]{64}$/.test(args.automatic))) throw new Error('--automatic requires phone-names and a current link key without --dry-run')
   if (['accounts', 'keep-local', 'sweep'].includes(args.cmd) && (incompatible || args.restartApproved || args.moveOnly)) throw new Error(`${args.cmd} accepts only --json`)
   if (['finish', 'undo'].includes(args.cmd) && (incompatible || args.cmd === 'undo' && args.moveOnly)) throw new Error(`${args.cmd} accepts only --json and --restart-approved`)
   if (args.restartApproved != null && !/^[a-f0-9]{64}$/.test(args.restartApproved)) throw new Error('restart approval token must be the one displayed by the engine')
@@ -5454,6 +5599,11 @@ async function main(argv) {
     if (!file) return
     if (stopped) out.write(`  pending     ${stopped}\n`)
     out.write(`\n  receipt     ${file}\n  undo        npx claude-transplant undo\n${note ? `  then        ${note}\n` : ''}`)
+  }
+  if (args.cmd === 'phone-names') {
+    const result = await restorePhoneNames(paths, { dry: args.dry, automatic: args.automatic })
+    if (args.json) return emit(result)
+    return out.write(`${quantity(args.dry ? result.eligible : result.restored, 'phone name')} ${args.dry ? 'eligible' : 'restored'}\n`)
   }
   if (args.cmd === 'menubar') return out.on('error', () => {}).write(`${await locked(paths, () => menubar(paths, args.remove, args.snapshot))}\n`)
   if (args.cmd === 'sweep') {
@@ -5624,6 +5774,9 @@ async function main(argv) {
       const timeouts = deferred?.mode === 'local' ? await idleTimeouts(paths, table) : new Map()
       const summary = latest?.receipt ? receiptSummary(latest.receipt) : null
       const done = summary && !deferred && !recoveryProblem && !needsRecovery(latest.receipt) && finishOkay(latest.receipt) ? all.find(row => sameAccount(row, latest.receipt.toAccount ?? {}))?.label ?? latest.receipt.to : null
+      const destination = all.find(account => account.active)
+      const links = phoneLinks(latest?.receipt, destination)
+      const phoneTitleKeys = links.map(link => phoneKey(latest.receipt, [link]))
       const involved = row => [...(deferred?.sources ?? []), deferred?.receipt.toAccount].some(other => other && sameAccount(other, row))
       return emit(all.filter(row => !idleStray(row) || involved(row)).map(({ account, org, email, orgName, label, stats, active, signedIn, identityState, sessions, unreadable, activeAt, stray }) => {
         const source = deferred?.sources.find((candidate) => sameAccount(candidate, { account, org }))
@@ -5653,6 +5806,7 @@ async function main(argv) {
           pendingWaiting: waiting,
           pendingCancel: source && deferred.mode === 'cloud' ? cloudCancelToken(latest.file, source) : null,
           kept: Boolean(latest?.receipt?.cloudChecks?.some(check => sameAccount(check, { account, org }) && check.status === 'cancelled')),
+          phoneTitleKeys: active ? phoneTitleKeys : undefined,
           receiptMoved: summary?.moved ?? null,
           receiptSummary: summary,
           receiptDone: done,
