@@ -256,9 +256,15 @@ struct MoveProgress {
         }
     }
     var detail: String {
+        if phase == "prepare", remainingSessions == nil, let completed, let total, total > 0 {
+            return "\(percent)% · Checking sessions · \(completed) of \(total)"
+        }
         if phase == "reopen" { return "\(percent)% · Starting Claude now" }
         if phase == "earlyMove", let completed, let total { return "\(percent)% · Moving sessions · \(completed) of \(total)" }
-        if phase == "earlyFinalize" || phase == "finalize" { return "\(percent)% · Finishing checks" }
+        if phase == "earlyFinalize" || phase == "finalize" {
+            if let completed, let total, total > 0 { return "\(percent)% · Finishing checks · \(completed) of \(total)" }
+            return "\(percent)% · Finishing checks"
+        }
         if phase == "recheck" || phase == "rescan" { return "\(percent)% · Checking for changes" }
         return remainingSessions.flatMap { $0 > 0 ? "\(percent)% · \($0) \($0 == 1 ? "session" : "sessions") left" : nil } ?? "\(percent)%"
     }
@@ -1266,7 +1272,7 @@ final class Model: ObservableObject {
         process.executableURL = URL(fileURLWithPath: node(config.node))
         process.arguments = config.arguments(args)
         let manual = args.contains("--from") || args.first == "finish"
-        if manual { process.qualityOfService = .userInitiated }
+        process.qualityOfService = manual ? .userInitiated : .utility
         let activity = manual ? ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Moving Claude sessions") : nil
         launch(process, timeout: args.first == "accounts", line: line) { status, error in
             if let activity { ProcessInfo.processInfo.endActivity(activity) }

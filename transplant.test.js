@@ -364,14 +364,18 @@ test('one transient worker inspection failure retries the full snapshot and pers
   for (const failures of [1, 2]) {
     const result = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.T, '--json'], `
       const run = childProcess.spawnSync
-      let attempts = 0
-      childProcess.spawnSync = (file, args, ...rest) => file !== '/bin/ps' ? run(file, args, ...rest)
-        : args[1].endsWith('command=') && ++attempts <= ${failures} ? { error: { code: 'ETIMEDOUT' }, status: null } : { status: 0, stdout: '' }
+      let attempts = 0, fresh = false
+      childProcess.spawnSync = (file, args, ...rest) => {
+        if (file !== '/bin/ps') return run(file, args, ...rest)
+        if (attempts === 1 && args[1].endsWith('comm=')) fresh = rest[0].timeout > 2000
+        if (attempts === 1 && (!fresh || rest[0].timeout <= 2000)) throw new Error('stale or short retry')
+        return args[1].endsWith('command=') && ++attempts <= ${failures} ? { error: { code: 'ETIMEDOUT' }, status: null } : { status: 0, stdout: '' }
+      }
     `)
     if (failures === 1) assert.equal(result.code, 0, result.stderr)
     else {
       assert.notEqual(result.code, 0)
-      assert.match(result.stdout + result.stderr, /cannot inspect running workers/)
+      assert.match(result.stdout + result.stderr, /cannot inspect running workers .*ps command, ETIMEDOUT/)
     }
   }
 })
@@ -9371,6 +9375,78 @@ test('the planning cache skips unchanged analysis but never authorizes a move', 
   assert.deepEqual(await readdir(teamDir), [`local_${SOURCE}.json`])
 })
 
+test('timestamp drift reuses only identical bytes and never changes the identity or content checks', async t => {
+  for (const mode of ['touch', 'edit', 'replace']) await t.test(mode, async () => {
+    const h = await home(), file = path.join(h.project, SOURCE + '.jsonl')
+    await h.write(SOURCE, [entry('user', 1, null, SOURCE, { message: { role: 'user', content: 'alpha' } })])
+    await h.record('P', SOURCE, rehomeRecord())
+    const all = await accounts(h.paths, []), from = all.find(a => a.account === h.acct.P), to = all.find(a => a.account === h.acct.T)
+    const scan = () => inventory([from], to, h.paths, () => {}, { processes: [], writeCache: true })
+    const initial = await scan()
+    const change = () => {
+      if (mode === 'touch') fsSync.utimesSync(file, 1000, 1000)
+      if (mode === 'replace') {
+        fsSync.copyFileSync(file, file + '.copy')
+        fsSync.renameSync(file + '.copy', file)
+      }
+      if (mode === 'edit') writeFileSync(file, readFileSync(file, 'utf8').replace('alpha', 'bravo'))
+    }
+    change()
+    const refreshed = await scan()
+    assert.equal(refreshed.cacheStats.historyHits, Number(mode === 'touch'))
+    assert.equal(initial.move[0].contentSha === refreshed.move[0].contentSha, mode !== 'edit')
+    assert.equal((await scan()).cacheStats.historyHits, 1)
+    await writeFile(file, (await readFile(file, 'utf8')).replace('bravo', 'alpha'))
+    const ready = await scan()
+    let changed = false, retried = false
+    const result = await move(ready, to, h.paths, (stage, text, progress) => {
+      if (stage === 'recovery') retried = true
+      if (stage === 'verify' && progress?.completed === 0 && !changed) { changed = true; change() }
+    })
+    assert.ok(changed && result.ok && result.receipt.verification.ok)
+    assert.equal(retried, mode !== 'touch')
+    assert.equal(result.receipt.superseded.length, 1)
+    assert.ok((await undo(h.paths, { processes: [] })).dest)
+  })
+})
+
+test('only the selected Desktop worker can defer changing sidecars to a fresh restart scan', async t => {
+  const h = await home(), mock = taskHarness(desktopFixture()), dir = path.join(h.project, SOURCE), file = path.join(dir, 'log')
+  for (const sid of [SOURCE, id(77)]) {
+    await h.write(sid, [entry('user', 1, null, sid)])
+    await h.record('P', sid, rehomeRecord())
+  }
+  await mkdir(dir)
+  await writeFile(file, 'a')
+  const canonical = await fs.realpath(file), original = fs.lstat
+  const spy = t.mock.method(fs, 'lstat', async (name, ...args) => {
+    const result = await original(name, ...args)
+    if (name === canonical && !mock.calls.length) await appendFile(file, 'b')
+    return result
+  })
+  syncBuiltinESMExports()
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports() })
+  const all = await accounts(h.paths, []), from = all.find(a => a.account === h.acct.P), to = all.find(a => a.account === h.acct.T)
+  const busy = await inventory([from], to, h.paths, () => {}, { processes: mock.rows })
+  assert.equal(busy.rejected[0].error, 'sidecars changed while reading')
+  assert.equal(await restartPlan(busy, h.paths, [mock.rows[0], { ...mock.rows[1], desktopPid: null }]), null)
+  const planned = await executeMove([from], to, h.paths, { io: mock.io })
+  assert.deepEqual(planned.plan.held.map(row => row.id), [SOURCE])
+  mock.beforeQuit = async () => {
+    const [receipt] = (await readdir(h.paths.state)).filter(name => /^20.*\.json$/.test(name))
+    const saved = await readReceipt(path.join(h.paths.state, receipt))
+    assert.equal(saved.failed.length, 0)
+    assert.equal(saved.held.length, 1)
+    assert.equal(saved.sessions.length, 1)
+  }
+  const done = await executeMove([from], to, h.paths, { io: mock.io, approve: planned.plan.token })
+  assert.equal(done.ok, true, done.reason)
+  assert.equal(done.receipt.sessions.length, 2)
+  assert.equal(done.receipt.held.length, 0)
+  assert.equal(done.receipt.failed.length, 0)
+  assert.ok((await stat(file)).size > 1)
+})
+
 test('rehome verification catches transcript and sidecar drift after placement', async () => {
   const h = await home()
   const teamDir = path.join(h.paths.records, h.acct.P, h.org.T)
@@ -11036,6 +11112,8 @@ struct StateChecks {
         }
         var counts = MoveProgress(now: 0)
         precondition(counts.detail == "0%")
+        counts.update("scan", completed: 3, total: 800, now: 0)
+        precondition(counts.detail == "0% · Checking sessions · 3 of 800")
         counts.sessions(total: 498, remaining: 226)
         counts.update("scan", completed: 0, total: 800, now: 0)
         counts.update("scan", completed: 3, total: 800, now: 3)
@@ -12504,6 +12582,7 @@ test('synthetic menubar installation reports the package version without invokin
       assert.match(result.stdout, /Installing menu bar app[\s\S]*menubar installed/)
     }
     assert.equal(await readFile(binary, 'utf8'), 'synthetic binary')
+    assert.match(await readFile(path.join(h.root, 'Library/LaunchAgents/io.github.vitaliyhayda.claude-transplant.plist'), 'utf8'), /<key>ProcessType<\/key><string>Interactive<\/string>/)
     assert.equal(await readFile(hash, 'utf8'), buildKey(JSON.parse(await readFile(path.join(h.root, 'compiler.json')))))
     assert.ok((await readFile(path.join(app, 'Info.plist'), 'utf8')).includes(JSON.parse(await readFile(path.join(here, 'package.json'))).version))
     const script = path.join(h.paths.state, 'Claude Transplant.app/Contents/Resources/transplant.js')

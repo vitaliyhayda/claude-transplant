@@ -27,6 +27,7 @@ const PARENT_MISSING = 'parent Desktop record is absent from the target and move
 const TASK_FAMILY_BLOCKED = 'scheduled task family blocked by'
 const desktopExecutable = (file) => typeof file === 'string' && file.endsWith('/Claude.app/Contents/MacOS/Claude')
 const SHUTDOWN_WAIT = 30_000
+const SIDECARS_CHANGED = 'sidecars changed while reading'
 const REOPEN_RESERVE = 8_000
 const STALL_WAIT = 60_000
 const localActivity = new AsyncLocalStorage()
@@ -284,11 +285,12 @@ export function parseProcesses(processes, commands, app = '/Applications/Claude.
 }
 
 const processTable = (app, retry = true) => {
-  const options = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 2000, env: { ...process.env, LC_ALL: 'C' } }
+  const options = { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: retry ? 2000 : 10000, env: { ...process.env, LC_ALL: 'C' } }
   const processes = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,comm='], options)
   const commands = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,command='], options)
-  if (retry && [processes, commands].some(result => ['ETIMEDOUT', 'EINTR'].includes(result.error?.code))) return processTable(app, false)
-  if ([processes, commands].some((result) => result.error || result.status !== 0)) throw new Error('cannot inspect running workers')
+  const failed = [processes, commands].find(result => result.error || result.status !== 0)
+  if (retry && ['ETIMEDOUT', 'EINTR', 'EAGAIN'].includes(failed?.error?.code)) return processTable(app, false)
+  if (failed) throw new Error(`cannot inspect running workers (ps ${failed === processes ? 'comm' : 'command'}, ${failed.error?.code ?? failed.signal ?? failed.status})`)
   const directory = path.join(os.homedir(), '.claude/sessions')
   let registrations = []
   try {
@@ -349,6 +351,7 @@ export async function restartPlan(inv, paths, table = processTable(paths.claudeA
   const target = inv && all.find((account) => sameAccount(account, inv.toAccount))
   const released = target ? localPlan([...inv.move, ...inv.blocked].map(release), target).move : []
   const candidates = inv ? [
+    ...inv.rejected.filter(row => !row.target && row.error === SIDECARS_CHANGED && validDesktopRecord(row)).map(row => ({ row, source: row })),
     ...released.filter((row) => inv.blocked.some((source) => source.file === row.file)).map((row) => ({ row, source: row })),
     ...inv.there.flatMap((source) => {
       const target = inv.targets.find((row) => row.id === source.cloudTargetId)
@@ -623,7 +626,7 @@ async function tree(root, canonicalRoot) {
       else if (e.isFile() || e.isSymbolicLink()) out.push(p)
       else throw new Error(`unsupported entry ${p}`)
     }
-    if (statIdentity(await lstat(dir, { bigint: true })) !== statIdentity(before) || await realpath(dir) !== path.resolve(dir)) throw new Error('sidecars changed while reading')
+    if (statIdentity(await lstat(dir, { bigint: true })) !== statIdentity(before) || await realpath(dir) !== path.resolve(dir)) throw new Error(SIDECARS_CHANGED)
   }
   const detail = await lstat(canonicalRoot).catch(error => { if (error.code === 'ENOENT') return null; throw error })
   if (detail) await walk(canonicalRoot)
@@ -641,7 +644,7 @@ async function treeFingerprint(root) {
     const identity = statIdentity(detail)
     signatures.set(file, identity)
     const fingerprint = detail.isSymbolicLink() ? `link:${identity}:${sha(await readlink(file, { encoding: 'buffer' }))}` : identity
-    if (statIdentity(await lstat(file, { bigint: true })) !== identity) throw new Error('sidecars changed while reading')
+    if (statIdentity(await lstat(file, { bigint: true })) !== identity) throw new Error(SIDECARS_CHANGED)
     return { rel: path.relative(canonicalRoot, file), fingerprint }
   }))
   if (await mappedPath(root) !== canonicalRoot) throw new Error('sidecar root mapping changed while reading')
@@ -656,7 +659,7 @@ async function manifest(root, cache = null) {
   const rows = prior?.rows ?? []
   if (!prior) for (const file of files) {
     const detail = await lstat(file, { bigint: true })
-    if (statIdentity(detail) !== before.signatures.get(file)) throw new Error('sidecars changed while reading')
+    if (statIdentity(detail) !== before.signatures.get(file)) throw new Error(SIDECARS_CHANGED)
     const rel = path.relative(before.canonicalRoot, file)
     if (detail.isSymbolicLink()) {
       const data = await readlink(file, { encoding: 'buffer' })
@@ -666,7 +669,7 @@ async function manifest(root, cache = null) {
       rows.push({ rel, bytes: data.length, sha: sha(data) })
     }
   }
-  if (!sameTree(before, await treeFingerprint(root))) throw new Error('sidecars changed while reading')
+  if (!sameTree(before, await treeFingerprint(root))) throw new Error(SIDECARS_CHANGED)
   if (cache && !prior) cacheStore(cache, 'manifests', root, signature, { rows })
   return manifestOf(rows, before.fingerprint, before.canonicalRoot)
 }
@@ -1980,7 +1983,16 @@ async function supplementalCoverage(events, row, budget, inputs = null) {
   return { matchMode: 'artifacts', artifactCounts: counts, artifactSignature: sha(stable(events)) }
 }
 
-async function priorHistory(cache, key) {
+async function sameTranscriptBytes(transcript, before, current, contentSha) {
+  if (!before || !current || !contentSha) return false
+  const [dev, ino, size] = before.split(':')
+  if (!current.startsWith(`${dev}:${ino}:${size}:`)) return false
+  const plan = { transcript, canonical: await mappedPath(transcript), dev, ino }
+  const state = await bridgeFile(plan, false, handle => bridgeRead(plan, handle, false))
+  return state.fingerprint === current && state.sha === contentSha
+}
+
+async function priorHistory(cache, key, transcript) {
   cache.used.histories.add(key)
   const item = cache.data.histories[key]
   const dependencies = item?.value?.dependencies
@@ -1988,11 +2000,19 @@ async function priorHistory(cache, key) {
   if (Array.isArray(dependencies) && encoded && Array.isArray(encoded.events) && Array.isArray(encoded.bridgeOwners) && typeof encoded.contentSha === 'string') {
     try {
       const current = await Promise.all(dependencies.map(async ([file]) => [file, await fingerprint(file, cache)]))
-      if (sha(stable(current)) === item.signature) {
-        cache.stats.historyHits++
-        const events = new Map(encoded.events)
-        return { ...encoded, bridgeOwners: uniqueBridgeOwners(encoded.bridgeOwners), events, roots: new Set(events.keys()) }
+      const signature = sha(stable(current))
+      if (signature !== item.signature) {
+        const changed = dependencies.filter(([, prior], i) => prior !== current[i][1])
+        if (changed.length !== 1 || changed[0][0] !== transcript || sha(stable(dependencies)) !== item.signature ||
+            !await sameTranscriptBytes(transcript, changed[0][1], cache.fingerprints.get(transcript), encoded.contentSha)) {
+          cache.stats.historyMisses++
+          return null
+        }
+        cacheStore(cache, 'histories', key, signature, { dependencies: current, result: encoded })
       }
+      const events = new Map(encoded.events)
+      cache.stats.historyHits++
+      return { ...encoded, bridgeOwners: uniqueBridgeOwners(encoded.bridgeOwners), events, roots: new Set(events.keys()) }
     } catch {}
   }
   cache.stats.historyMisses++
@@ -2002,7 +2022,7 @@ async function priorHistory(cache, key) {
 async function history(id, transcript, ctx, cwd = '') {
   const cacheKey = ctx.cache ? sha(stable({ version: CACHE_VERSION, semanticVersion: SEMANTIC_VERSION, id, transcript, cwd })) : null
   if (ctx.cache) {
-    const prior = await priorHistory(ctx.cache, cacheKey)
+    const prior = await priorHistory(ctx.cache, cacheKey, transcript)
     if (prior) return prior
   }
   await fingerprint(transcript, ctx.cache)
@@ -3039,7 +3059,7 @@ async function snapshotPlan(item) {
   return plan
 }
 
-async function verify(rows, report = () => {}, check = () => {}) {
+async function verify(rows, moved, report = () => {}, check = () => {}) {
   const bad = { transcript: 0, sidecars: 0, desktop: 0 }
   const problems = []
   const flag = (key, r) => { bad[key]++; problems.push({ id: r.targetId, title: r.title, check: key }) }
@@ -3049,7 +3069,12 @@ async function verify(rows, report = () => {}, check = () => {}) {
     try {
       const targetDir = r.targetDir ?? path.join(path.dirname(r.targetTranscript), r.targetId)
       const currentFingerprint = await fingerprint(r.targetTranscript).catch(() => null)
-      if (!currentFingerprint || currentFingerprint !== r.transcriptFingerprint) flag('transcript', r)
+      if (!currentFingerprint || currentFingerprint !== r.transcriptFingerprint) {
+        const source = moved.find(row => row.file && row.transcript === r.targetTranscript && row.record.sessionId === r.targetRecordId)
+        if (!r.bridgeAppend && await sameTranscriptBytes(r.targetTranscript, r.transcriptFingerprint, currentFingerprint, source?.contentSha).catch(() => false)) {
+          r.transcriptFingerprint = currentFingerprint
+        } else flag('transcript', r)
+      }
       if (!sameTree(r.sidecars, await treeFingerprint(targetDir).catch(() => null))) flag('sidecars', r)
       const raw = await readFile(r.record, 'utf8').catch(() => null)
       if (!raw || sha(raw) !== r.recordSha) flag('desktop', r)
@@ -4441,7 +4466,8 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   const held = inv.held ?? []
   const heldFiles = new Set(held.flatMap(row => row.sources.map(source => source.file)))
   const unheldFailures = row => {
-    if (row.cloudAccount || !row.sources?.length || ![WORKER_OWNS, PARENT_MISSING, SCHEDULER_OWNS].includes(row.error)) return [row]
+    const pendingScan = !context.restart && row.error === SIDECARS_CHANGED
+    if (row.cloudAccount || !row.sources?.length || !pendingScan && ![WORKER_OWNS, PARENT_MISSING, SCHEDULER_OWNS].includes(row.error)) return [row]
     const sources = row.sources.filter(source => !heldFiles.has(source.file))
     return sources.length ? [{ ...row, sources }] : []
   }
@@ -4559,7 +4585,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   } finally { await journal?.close() }
   await journal?.compact()
   context.check?.(true)
-  const { ok, lines, problems } = await verify(receipt.sessions.slice(previousCount), report, context.check)
+  const { ok, lines, problems } = await verify(receipt.sessions.slice(previousCount), inv.move, report, context.check)
   const priorProblems = context.existing ? receipt.appendCheckpoint.verification?.problems ?? [] : []
   receipt.verification = { ok: ok && receipt.appendCheckpoint?.verification?.ok !== false && !priorProblems.length, problems: [...priorProblems, ...problems] }
   await save()
@@ -5456,7 +5482,7 @@ async function menubar(paths, remove, snapshot) {
   await rm(app, { recursive: true, force: true })
   await rename(fresh, app)
   await mkdir(path.dirname(agent), { recursive: true })
-  await writeFile(agent, plist({ Label: LABEL, ProgramArguments: [binary], RunAtLoad: true }))
+  await writeFile(agent, plist({ Label: LABEL, ProgramArguments: [binary], ProcessType: 'Interactive', RunAtLoad: true }))
   const load = spawnSync('launchctl', ['bootstrap', domain, agent], { encoding: 'utf8' })
   if (load.status !== 0) throw new Error(`launchctl failed: ${(load.stderr || '').trim()}`)
   return `menubar installed | starts at login | ${app}`

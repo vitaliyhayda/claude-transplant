@@ -59,7 +59,7 @@ From this repo instead of npm: `npx github:vitaliyhayda/claude-transplant` (appe
 - The last move's result stays until the next move or Reset, even after a restart.
 - Open chats offer Restart Claude and move, and Finish the move continues pending work. Small links offer Undo last move, Keep moved sessions while work remains, Show restart warnings when they are off, and Update to X when npm has a newer version. When the remaining work can't move, Keep and Undo are buttons.
 - Held sessions move once their workers stop. Cloud cleanup retries under the signed-in login, and cleanup for another login waits for that sign-in unless Leave old copies and move skips it. While Claude starts, the panel says Waiting for Claude instead of asking you to sign in.
-- Starts at login and shows estimated progress. Large transcripts advance the percentage as they are read. The session count changes only after a record is processed.
+- Starts at login and shows estimated progress. The panel counts records during the scan and checks during finalization. Placement progress also accounts for transcript size. Finish checks the destination again, even if only a few sessions remain.
 - After a successful Move or Finish that places sessions, the panel opens Claude in the background if it is closed. If opening fails, click Open Claude. That button never repeats the transfer. Pending cloud checks are shown separately.
 - Updates show the current step and elapsed time. A version change can reuse the installed binary when the Swift source, compiler options, architecture and binary still match. Builds use a staged bundle before replacing the app. The first upgrade from an older app still shows its old update screen.
 - Bundles its own CLI, so rerun `menubar` after upgrading.
@@ -200,6 +200,8 @@ Eligibility:
 
 Workers are identified by record id, CLI session id, PID, start time and ancestry. External CLI workers are always refused, because restarting Desktop does not stop them.
 
+If a Desktop worker is changing a session's supporting files, the session waits for a fresh scan after an approved restart. A transient process inspection failure gets one fresh snapshot with more time. If inspection still fails, the move stops and reports which check failed.
+
 Restarts:
 
 - When a move needs Desktop closed, the engine prints a plan first, and the menubar names the Code workers, windows, Chat, Cowork and background commands that will close. Approval covers that exact process list, or the saved choice to skip the warning. Task registry changes need Desktop stopped or both account and organization pairs known to be inactive. Other cold moves show no dialog.
@@ -224,7 +226,7 @@ Safety:
 - Later moves and sweeps save title, archive and starred changes under `drift/<receipt>`. Missing or unreadable records keep a warning.
 - Sidecar symbolic links are accepted only as leaves inside real session folders, and only their target text and identity are read. Session folder links and special files are refused.
 - Fork lineage follows `forkedFrom` pointers to their roots. A repeated message id counts as a replay only when one existing copy holds every filled tool-result value and producer marker, ignoring runtime metadata and token usage. Different filled values and complementary partial copies are refused.
-- A disposable planning cache lives in `cache.json` in the tool's folder. Every write decision reads live files, so it can be deleted any time.
+- The disposable planning cache lives in `cache.json`. When only a transcript's timestamps change, the tool can reuse its analysis after checking the same file's full SHA-256 digest and all other dependencies. Placement still checks the live files.
 
 ## Reading the output
 
@@ -271,6 +273,8 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | Parse the same transcript separately for messages and fork history | One pass supplies both. Placement still checks the live file, even when its last line clears a Remote Control link |
 | Assume a new Remote Control link inherits its Desktop title | A new link can show a machine name or a local address even when Desktop and the transcript both have the right title |
 | Compile the menu bar app on every version bump | A version-only update can refresh the bundled CLI and version without rebuilding identical Swift code |
+| Request higher priority only on the child process | The standard login agent limited both processes to utility priority. The menu bar now requests application scheduling and keeps automatic checks at utility priority |
+| Treat a timestamp change as a new conversation | A timestamp changed during a move while every byte still matched. Rechecking the digest avoids rolling back and retrying an identical transcript |
 | Measure attributed text while drawing the menu bar percentage | On macOS 27.2.1, AppKit crashed during attributed text sizing in the menu icon drawing callback mid-move. The icon now draws precomputed digit and percent outlines |
 | Derive a stopped move from every remaining local refusal | An exhausted pre-quit failure can succeed on continuation while an unrelated informational refusal remains. New stopped receipts track the exhausted local failure keys and prune resolved keys, while older receipts keep their original behavior |
 | Change ownership on the server | No API reassigns a session |
@@ -318,7 +322,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 | 4.1.5 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 | 4.1.4 | 27.0.1 | 3.6556.2 | 2.1.308 | 2026-10-26 |
 
-4.4.0 was tested with synthetic moves, mocked Remote Control responses and local Swift builds. The phone display and a live self-update remain unverified.
+On December 23, 2026, a 4.4.0 preview moved and verified 586 of 647 sessions on macOS 27.2.1, Desktop 19.56994.1 and Claude Code 2.1.355. Worker inspection stopped the restart. Version 4.3.1 finished the remaining 61 and transferred 13 scheduled tasks. The subsequent fixes were tested with synthetic sessions. The phone display and a live self-update remain unverified.
 
 4.3.1 was tested with synthetic sessions, simulated app launches and timing data from seven earlier moves.
 
